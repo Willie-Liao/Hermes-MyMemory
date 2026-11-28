@@ -2449,7 +2449,13 @@ def test_daily_stamp_refreshes_month_strength_and_keywords(tmp_path, monkeypatch
     """A daily recall must update citing month rows without counting as a month recall."""
     from datetime import date
 
-    from monthly_schema import MonthlyDecision, MonthlyPayload, MonthlyProcedure, MonthlyRange
+    from monthly_schema import (
+        MonthlyDecision,
+        MonthlyEntity,
+        MonthlyPayload,
+        MonthlyProcedure,
+        MonthlyRange,
+    )
     from monthly_writer import load_month, write_month
     from recall.ids import BlockIndex
     from recall.strength import refresh_citing_month_rows, stamp_recall_on_card, strength_value
@@ -2515,8 +2521,26 @@ def test_daily_stamp_refreshes_month_strength_and_keywords(tmp_path, monkeypatch
             range=MonthlyRange(start="2026-11-01", end="2026-11-30"),
             key_procedures=(procedure, untouched),
             key_decisions=(decision,),
+            entities=(
+                MonthlyEntity(key="parents", canonical="Parents", embedding="false"),
+            ),
         )
     )
+    month_path = staging / "monthly" / "2026-11.md"
+    stored = month_path.read_text(encoding="utf-8")
+    marked = stored.replace("embedding: 'false'", "embedding: 'true'", 1)
+    marked = marked.replace('embedding: "false"', 'embedding: "true"', 1)
+    if marked == stored:
+        marked = stored.replace("embedding: false", "embedding: 'true'", 1)
+    assert marked != stored
+    month_path.write_text(marked, encoding="utf-8")
+    cache_calls = {"n": 0}
+
+    def _count_load_cache(*_args, **_kwargs):
+        cache_calls["n"] += 1
+        return {}
+
+    monkeypatch.setattr("recall.embed_cache.load_cache", _count_load_cache)
     assert stamp_recall_on_card(cited, staging=staging, now=when)
     saved = load_month("2026-11")
     stamped = saved.key_procedures[0]
@@ -2562,6 +2586,8 @@ def test_daily_stamp_refreshes_month_strength_and_keywords(tmp_path, monkeypatch
         4,
     )
     assert moved.strength != 0
+    assert cache_calls["n"] == 0
+    assert load_month("2026-11").entities[0].embedding == "true"
 
 
 def test_month_stamp_refreshes_sibling_after_its_own_write(tmp_path, monkeypatch):

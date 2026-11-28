@@ -290,14 +290,12 @@ def refresh_citing_month_rows(
     staging: Path | None = None,
     now: date | None = None,
 ) -> None:
-    """Rewrite month strength and canonicals from the daily cards those rows cite.
+    """Patch citing rows in the month file so a recall cannot parse the embedding cache.
 
-    The month file used to keep the snapshot from the last generate or month-id
-    recall, so a later daily strength or keyword edit never showed up. This does
-    not add recall credit. Fail-open: one bad month file does not abort the daily write.
-    Omit daily_id to refresh every row. After deploy, run that once against the
-    live staging root so months already on disk, including 2026-11, copy the
-    current daily strength and canonicals. Prose on those rows stays as written.
+    A MonthlyPayload dump ran entity_slot on every entity and re-read the cache
+    for each one. Fail-open: one bad month file does not abort the daily write.
+    This does not add recall credit. Omit daily_id to refresh every row.
+    Prose and the stored embedding stay as written.
     """
     if os.environ.get("PYTEST_CURRENT_TEST") and not os.environ.get("RECALL_PERSIST_IN_TEST"):
         return
@@ -307,7 +305,6 @@ def refresh_citing_month_rows(
     if not monthly.is_dir():
         return
     try:
-        from monthly_writer import dump_yaml, loads, payload_from_dict
         from .ids import BlockIndex
     except ImportError:
         return
@@ -315,11 +312,37 @@ def refresh_citing_month_rows(
         store = BlockIndex(root)
     except Exception:
         return
+    try:
+        from io import StringIO
+
+        from ruamel.yaml import YAML
+
+        from memory_staging import _split_week_doc_frontmatter
+    except ImportError:
+        return
+    engine = YAML()
+    engine.preserve_quotes = True
+    engine.allow_unicode = True
     for path in sorted(monthly.glob("????-??.md")):
         try:
-            payload = loads(path.read_text(encoding="utf-8"))
-            data = payload.to_dict()
-        except (OSError, ValueError):
+            text = path.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        if wanted and wanted not in text:
+            continue
+        try:
+            fm, body = _split_week_doc_frontmatter(text)
+            if fm is not None:
+                if not body or not text.endswith(body):
+                    continue
+                header = text[: len(text) - len(body)]
+            else:
+                header = ""
+                body = text
+            data = engine.load(StringIO(body))
+        except Exception:
+            continue
+        if not isinstance(data, dict):
             continue
         changed = False
         for section, procedure in (("key_decisions", False), ("key_procedures", True)):
@@ -343,8 +366,13 @@ def refresh_citing_month_rows(
         if not changed:
             continue
         try:
-            path.write_text(dump_yaml(payload_from_dict(data)), encoding="utf-8")
-        except (OSError, ValueError):
+            buf = StringIO()
+            engine.dump(data, buf)
+            dumped = buf.getvalue()
+            if dumped and not dumped.endswith("\n"):
+                dumped += "\n"
+            path.write_text(header + dumped, encoding="utf-8")
+        except Exception:
             continue
 
 
@@ -359,25 +387,42 @@ def _stamp_month_row(
     seen: set[str] | None = None,
     index: Any = None,
 ) -> dict[str, Any] | None:
-    """Write the row's own counter and leave the same credit on each evidence card.
+    """Credit this month row in the file so the stamp cannot rebuild every entity.
 
-    A later rewrite can reset the row. The daily cards keep the credit, and the
-    row's stored strength is recomputed from those cards after this stamp.
-    Procedure canonicals are copied from those same cards so a month file does
-    not wait for the model to emit them. A missing evidence card is skipped so
-    one bad id cannot abort the turn.
+    A full month rebuild re-checked embedding for the whole month before the row
+    was found. The daily cards keep the same credit, and this row's stored
+    strength is recomputed from those cards. Procedure canonicals are copied
+    from those cards. A missing evidence card is skipped.
     """
-    from monthly_writer import dump_yaml, loads, payload_from_dict
     from .ids import BlockIndex
 
     path = _month_file(staging, month_key)
     if not path.is_file():
         return None
     try:
-        payload = loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        text = path.read_text(encoding="utf-8")
+        from io import StringIO
+
+        from ruamel.yaml import YAML
+
+        from memory_staging import _split_week_doc_frontmatter
+
+        fm, body = _split_week_doc_frontmatter(text)
+        if fm is not None:
+            if not body or not text.endswith(body):
+                return None
+            header = text[: len(text) - len(body)]
+        else:
+            header = ""
+            body = text
+        engine = YAML()
+        engine.preserve_quotes = True
+        engine.allow_unicode = True
+        data = engine.load(StringIO(body))
+    except Exception:
         return None
-    data = payload.to_dict()
+    if not isinstance(data, dict):
+        return None
     section = "key_decisions" if kind == "decision" else "key_procedures"
     target = None
     for row in data.get(section) or []:
@@ -432,9 +477,15 @@ def _stamp_month_row(
         if fresh:
             target["procedure_keywords"] = fresh
     try:
-        body = dump_yaml(payload_from_dict(data))
-        path.write_text(body, encoding="utf-8")
-    except (OSError, ValueError):
+        from io import StringIO
+
+        buf = StringIO()
+        engine.dump(data, buf)
+        dumped = buf.getvalue()
+        if dumped and not dumped.endswith("\n"):
+            dumped += "\n"
+        path.write_text(header + dumped, encoding="utf-8")
+    except Exception:
         return None
     for evidence_id in evidence_ids:
         try:
