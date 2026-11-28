@@ -134,6 +134,9 @@ find "$DEST" -name '._*' -delete
 # A test removed from the pack is the same problem: run-tests.sh still collects it
 # on the gateway, so the install fails on code that no longer exists.
 # Their .pyc files outlive the .py because rsync never deletes __pycache__.
+# A gateway pytest run also leaves .pytest_cache, .test-hermes-home, and several
+# test_*.pyc tags. Those are not the suite. The .py files stay so run-tests.sh
+# can still collect them.
 purge_retired_mymemory_harnesses() {
   local dest="$1"
   local pack="${2:-}"
@@ -163,6 +166,8 @@ purge_retired_mymemory_harnesses() {
     done < <(find "$dest" -type f \( -name '*.py' -o -path '*/weekly/ui/src/*.test.ts' \) -print0 2>/dev/null)
   fi
   # A retired test is gone only when its bytecode is gone too.
+  # Living tests still pile up one .pyc per interpreter, so drop every test
+  # bytecode tag. The next pytest run writes one fresh file.
   local cache parent base stem src
   while IFS= read -r -d '' cache; do
     parent="$(dirname "$cache")"
@@ -170,11 +175,20 @@ purge_retired_mymemory_harnesses() {
       [[ -f "$src" ]] || continue
       base="$(basename "$src")"
       stem="${base%%.*}"
+      case "$stem" in
+        test_*|conftest)
+          rm -f "$src"
+          continue
+          ;;
+      esac
       if [[ ! -f "$parent/$stem.py" ]]; then
         rm -f "$src"
       fi
     done
   done < <(find "$dest" -type d -name '__pycache__' -print0 2>/dev/null)
+  # Pytest's own caches are not source. rsync --exclude does not delete a
+  # directory an earlier run already created on the gateway.
+  find "$dest" -type d \( -name '.pytest_cache' -o -name '.test-hermes-home' \) -prune -exec rm -rf {} + 2>/dev/null || true
   # Dated notes are repo history. A 1.1-only glob left every later note on the gateway.
   find "$dest" -maxdepth 1 -type f -name 'RELEASE_NOTES_*.md' -delete 2>/dev/null || true
 }
@@ -727,6 +741,14 @@ else
   apply_mymemory_workers
 fi
 
+tidy_install_test_artifacts() {
+  # The suite run writes caches beside the plugin and under ~/.cache.
+  # Leave the .py files. Drop the bytecode and pytest directories again,
+  # including ones this run just created.
+  purge_retired_mymemory_harnesses "$DEST" "$PACK_ROOT"
+  rm -rf "${MYMEMORY_TEST_TMPDIR:-${HOME}/.cache/mymemory-pytest}"
+}
+
 if [[ "$SKIP_TESTS" == true ]]; then
   echo ""
   echo "Skipping tests (--skip-tests)."
@@ -737,6 +759,7 @@ else
   "$SCRIPT_DIR/run-tests.sh" "$HERMES_HOME"
   test_rc=$?
   set -e
+  tidy_install_test_artifacts
   if [[ $test_rc -ne 0 ]]; then
     if [[ "$FORCE" == true ]]; then
       echo ""

@@ -2446,7 +2446,11 @@ def _daily_card(mem_id: str, *, importance: int = 3, keywords: str = "", extra: 
 
 
 def test_daily_stamp_refreshes_month_strength_and_keywords(tmp_path, monkeypatch):
-    """A daily recall must update citing month rows without counting as a month recall."""
+    """A daily recall must update citing month rows without scanning every daily card.
+
+    The month row's evidence ids name the files to open. A card table inside
+    that refresh would parse every daily file for an id no row cites.
+    """
     from datetime import date
 
     from monthly_schema import (
@@ -2534,14 +2538,28 @@ def test_daily_stamp_refreshes_month_strength_and_keywords(tmp_path, monkeypatch
         marked = stored.replace("embedding: false", "embedding: 'true'", 1)
     assert marked != stored
     month_path.write_text(marked, encoding="utf-8")
+    import recall.ids as ids
+
     cache_calls = {"n": 0}
+    index_builds = {"n": 0}
+    real_index = ids.BlockIndex
 
     def _count_load_cache(*_args, **_kwargs):
         cache_calls["n"] += 1
         return {}
 
+    class _CountingIndex(real_index):
+        """Count card-table builds so the month refresh cannot scan every daily file."""
+
+        def __init__(self, staging=None):
+            index_builds["n"] += 1
+            super().__init__(staging)
+
     monkeypatch.setattr("recall.embed_cache.load_cache", _count_load_cache)
-    assert stamp_recall_on_card(cited, staging=staging, now=when)
+    ready = real_index(staging)
+    monkeypatch.setattr(ids, "BlockIndex", _CountingIndex)
+    assert stamp_recall_on_card(cited, staging=staging, now=when, index=ready)
+    monkeypatch.setattr(ids, "BlockIndex", real_index)
     saved = load_month("2026-11")
     stamped = saved.key_procedures[0]
     held = saved.key_procedures[1]
@@ -2565,12 +2583,17 @@ def test_daily_stamp_refreshes_month_strength_and_keywords(tmp_path, monkeypatch
     text = (staging / "daily" / "2026-11-03.md").read_text(encoding="utf-8")
     text = text.replace("canonical: parents", "canonical: message").replace("家长", "消息")
     (staging / "daily" / "2026-11-03.md").write_text(text, encoding="utf-8")
+    monkeypatch.setattr(ids, "BlockIndex", _CountingIndex)
     refresh_citing_month_rows(cited, staging=staging, now=when)
+    monkeypatch.setattr(ids, "BlockIndex", real_index)
     replaced = load_month("2026-11")
     assert replaced.key_procedures[0].recall_n == 0
     assert [item["canonical"] for item in replaced.key_procedures[0].procedure_keywords] == ["message"]
     assert float(BlockIndex(staging).get(cited).parsed.get("recall_n") or 0) == 1
-    assert stamp_recall_on_card(decision_id, staging=staging, now=when)
+    monkeypatch.setattr(ids, "BlockIndex", _CountingIndex)
+    assert stamp_recall_on_card(decision_id, staging=staging, now=when, index=ready)
+    monkeypatch.setattr(ids, "BlockIndex", real_index)
+    assert index_builds["n"] == 0
     moved = load_month("2026-11").key_decisions[0]
     decision_card = dict(BlockIndex(staging).get(decision_id).parsed)
     assert moved.recall_n == 4

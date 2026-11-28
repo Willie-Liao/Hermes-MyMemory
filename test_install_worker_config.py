@@ -41,9 +41,10 @@ def test_install_sh_bash_n():
 
 
 def test_install_drops_cursor_tree_and_dated_test_files(tmp_path: Path):
-    """A gateway copy must not keep dated harnesses, retired modules, or release notes.
+    """A gateway copy must not keep dated harnesses, pytest caches, or old test bytecode.
 
     rsync will not delete those, and a named list of retired files goes stale.
+    The suite .py files stay so a later run-tests.sh can still collect them.
     The guidance probe stays because it is still in the pack.
     """
     home = tmp_path / "hermes"
@@ -59,6 +60,14 @@ def test_install_drops_cursor_tree_and_dated_test_files(tmp_path: Path):
     dated.write_text("raise SystemExit('stale week harness')\n", encoding="utf-8")
     dated_pyc.parent.mkdir(parents=True)
     dated_pyc.write_bytes(b"stale")
+    living_pyc = plugin / "weekly" / "__pycache__" / "test_weekly_tidy.cpython-313-pytest-9.0.3.pyc"
+    living_pyc.write_bytes(b"old-tag")
+    pytest_cache = plugin / "weekly" / ".pytest_cache" / "v" / "cache"
+    pytest_cache.mkdir(parents=True)
+    (pytest_cache / "nodeids").write_text("weekly/test_weekly_tidy.py\n", encoding="utf-8")
+    test_home = plugin / ".test-hermes-home" / "memories"
+    test_home.mkdir(parents=True)
+    (test_home / "staging.md").write_text("stale test home\n", encoding="utf-8")
     calendar_test.parent.mkdir(parents=True)
     calendar_test.write_text("raise SystemExit('stale calendar harness')\n", encoding="utf-8")
     stray_probe.write_text("raise SystemExit('stale probe')\n", encoding="utf-8")
@@ -74,6 +83,9 @@ def test_install_drops_cursor_tree_and_dated_test_files(tmp_path: Path):
     assert proc.returncode == 0, combined
     assert not dated.exists()
     assert not dated_pyc.exists()
+    assert not living_pyc.exists()
+    assert not pytest_cache.exists()
+    assert not test_home.exists()
     assert not calendar_test.exists()
     assert not stray_probe.exists()
     assert not retired_module.exists()

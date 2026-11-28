@@ -290,12 +290,12 @@ def refresh_citing_month_rows(
     staging: Path | None = None,
     now: date | None = None,
 ) -> None:
-    """Patch citing rows in the month file so a recall cannot parse the embedding cache.
+    """Follow month evidence ids so a stamp does not scan every daily card.
 
-    A MonthlyPayload dump ran entity_slot on every entity and re-read the cache
-    for each one. Fail-open: one bad month file does not abort the daily write.
-    This does not add recall credit. Omit daily_id to refresh every row.
-    Prose and the stored embedding stay as written.
+    A card table built before the text check parsed every daily file for an
+    id that no month row cites. Fail-open: one bad month file does not abort
+    the daily write. This does not add recall credit. Omit daily_id to
+    refresh every row. Prose and the stored embedding stay as written.
     """
     if os.environ.get("PYTEST_CURRENT_TEST") and not os.environ.get("RECALL_PERSIST_IN_TEST"):
         return
@@ -305,19 +305,13 @@ def refresh_citing_month_rows(
     if not monthly.is_dir():
         return
     try:
-        from .ids import BlockIndex
-    except ImportError:
-        return
-    try:
-        store = BlockIndex(root)
-    except Exception:
-        return
-    try:
         from io import StringIO
 
         from ruamel.yaml import YAML
 
         from memory_staging import _split_week_doc_frontmatter
+
+        from .ids import resolve_id
     except ImportError:
         return
     engine = YAML()
@@ -358,7 +352,7 @@ def refresh_citing_month_rows(
                     continue
                 cards = []
                 for evidence_id in evidence_ids:
-                    rec = store.get(evidence_id)
+                    rec = resolve_id(evidence_id, staging=root)
                     if rec is not None:
                         cards.append(dict(rec.parsed))
                 if _fill_row_from_cards(row, cards, procedure=procedure, now=now):
