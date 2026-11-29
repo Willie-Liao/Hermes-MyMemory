@@ -1555,14 +1555,22 @@ def render_bands(
     return text + BAND_FIDELITY_RULE
 
 
+# Why: routing on the query wording alone either refetches a fact the bands
+# already state, or treats a matching name as the answer. The check is whether
+# the injected text states the recipient, wording, decision, or day. A line
+# that only names the same person is a pointer, so the card still has to be fetched.
 RECALL_TRIGGER = (
-    "Call recall_memory before answering when the turn depends on something "
-    "not in this chat: a person, project, or thing named without context; "
-    "\"跟昨天一样\", \"上次那版\", \"like last time\"; what the user decided, "
-    "prefers, or how something was fixed before; or a memory header below "
-    "matches but you need the card body, exact day, or details. Skip it when "
-    "the injected memory already answers. Use session_search instead for the "
-    "exact wording of a past chat or which session said it."
+    "If the injected memory already states the fact this answer needs "
+    "(the recipient, the wording, the decision, or the exact day), answer "
+    "from that line and do not call recall_memory. "
+    "A band line that only names the same person, project, or day is a "
+    "pointer, not the content: call recall_memory with the mem- id or the "
+    "date that line prints. "
+    "Cues to run that check include \"跟昨天一样\", \"上次那版\", \"like last "
+    "time\", and any question about what the user decided, prefers, or how "
+    "something was fixed before. "
+    "Use session_search instead for the exact wording of a past chat or "
+    "which session said it."
 )
 
 _TIME_ARG_HINT = (

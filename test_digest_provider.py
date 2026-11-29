@@ -198,6 +198,10 @@ def test_system_prompt_names_bands_by_visible_header():
     text = MyMemoryProvider().system_prompt_block()
     assert text.startswith(RECALL_TRIGGER)
     assert "跟昨天一样" in text
+    # A later "always fetch" body line would undo the trigger's skip rule.
+    assert "summaries, not card bodies" not in text
+    assert "if a fact, procedure, or decision is needed" not in text
+    assert "does not already state" in text
     assert "Channel 4" not in text
     assert not re.search(r"(?<!\()Band [A-D]\b", text)
 

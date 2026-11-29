@@ -92,10 +92,17 @@ RSYNC_EXCLUDES=(
   # Week-numbered harnesses (test_w38_…) are one-off date tests, not the suite.
   --exclude 'test_w[0-9]*_*.py'
   --exclude 'debug_w[0-9]*_*.py'
+  # Date-stamped harnesses are the same kind; the purge below already drops them,
+  # so copying them first only to delete them is wasted churn.
+  --exclude 'test_*20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]*'
+  --exclude 'debug_*20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]*'
   # One-off probe scripts stay off the gateway. The guidance gate probe is the
   # current tool, so it has to win over that exclude.
   --include 'recall/probe_guidance_gate.py'
   --exclude 'probe_*.py'
+  # scripts/eval_*.py calls a live model and pulls private cards. It is a dev
+  # check, not part of the installed plugin.
+  --exclude 'scripts/eval_*.py'
   --exclude 'Install MyMemory.command'
   --exclude '__pycache__/'
   --exclude '.pytest_cache/'
@@ -128,9 +135,11 @@ echo ""
 rsync -a "${RSYNC_EXCLUDES[@]}" "$PACK_ROOT/" "$DEST/"
 # AppleDouble sidecars match *.py and are not UTF-8, so source scans fail after a Mac pack.
 find "$DEST" -name '._*' -delete
-# rsync does not delete a probe, debug script, or retired module left on the gateway.
-# .cursor holds local agent tests and dated fixtures (2026-07-11.md). Week-numbered
-# test_wNN_ / debug_wNN_ files are the same kind of leftover and must not stay installed.
+# rsync does not delete a probe, debug script, eval script, or retired module left
+# on the gateway. .cursor holds local agent tests and dated fixtures (2026-07-11.md).
+# Week-numbered test_wNN_ / debug_wNN_ files are the same kind of leftover and must
+# not stay installed. scripts/eval_*.py is the live sufficiency check; an older
+# install must not keep it.
 # A test removed from the pack is the same problem: run-tests.sh still collects it
 # on the gateway, so the install fails on code that no longer exists.
 # Their .pyc files outlive the .py because rsync never deletes __pycache__.
@@ -148,6 +157,7 @@ purge_retired_mymemory_harnesses() {
       -o -name 'debug_w[0-9]*_*.py' -o -name 'debug_w[0-9]*_*.pyc' \
       -o -name 'test_*20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]*' \
       -o -name 'debug_*20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]*' \
+      -o -name 'eval_*.py' -o -name 'eval_*.pyc' \
     \) ! -name 'probe_guidance_gate.py' ! -name 'probe_guidance_gate.*.pyc' -delete 2>/dev/null || true
   # A module or test left on the gateway after it left the pack still gets collected.
   # Name lists (span_weekly, weekly_brief_validate) went stale as soon as the next file was removed.

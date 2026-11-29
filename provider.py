@@ -46,12 +46,16 @@ from recall.tools import RECALL_TRIGGER  # noqa: E402
 # Why: a band rule the agent cannot map to a visible header is never applied.
 # Every band is named by its printed header (which also carries its recall
 # arguments), and the trigger sentence comes first so the agent knows when to
-# recall before it reads how.
+# recall before it reads how. The body must not undo the trigger's skip rule:
+# a later "bands are not card bodies, fetch whenever a fact is needed" line
+# wins over the earlier skip and refetches facts a wrap line already states.
 _SYSTEM_PROMPT_BLOCK = (
     RECALL_TRIGGER + " "
     "Injected memory sections (recent days, entity index, weeks, month "
-    "summaries) are summaries, not card bodies; each header names its band "
-    "and the recall_memory arguments it maps to. "
+    "summaries) are summaries; each header names its band and the "
+    "recall_memory arguments it maps to. A summary line that states the asked "
+    "detail is the answer; a line that only names the person, project, or day "
+    "points to a card. "
     "Memory / entity index (Band B) keys are the last-7-day daily entity index. "
     "Memory / weeks (Band C) entities: lines on older weeks are weekly.md "
     "canonical names, not card bodies. Matching preference is a constraint; "
@@ -61,13 +65,15 @@ _SYSTEM_PROMPT_BLOCK = (
     "bullet's weekday (Monday = that week's printed start) to one civil ISO "
     "date and call recall_memory with time_from and time_to set to that day, "
     "not the week span — optionally use its entities: name as query. "
-    "Prefer event cards in that day's dump; if a fact, procedure, or decision "
-    "is needed, recall_memory a related: id or expand_memory on the event. "
+    "Prefer event cards in that day's dump; if the bullet does not already "
+    "state the fact, procedure, or decision, recall_memory a related: id or "
+    "expand_memory on the event. "
     "If an embed match locates a month, week, or daily match, the same "
     "recall_memory call fills the card via mem-id or that civil day. "
     "If a Month summaries (Band D) block matches, pass that block's printed "
-    "ISO start and end. Fetch mem- ids from these sections with recall_memory "
-    "/ expand_memory; read daily YAML for bodies. Do not treat weekly/*.md or "
+    "ISO start and end. When a card body is needed, fetch mem- ids from these "
+    "sections with recall_memory / expand_memory; read daily YAML for bodies. "
+    "Do not treat weekly/*.md or "
     "monthly/*.md as the card corpus. MEMORY.md and USER.md are already in the "
     "system prompt — do not expect those hot files in the bands."
 )

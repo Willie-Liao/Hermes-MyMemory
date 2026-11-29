@@ -496,7 +496,11 @@ def test_recall_tool_schema_exposes_optional_time_bounds():
 
 
 def test_recall_tool_description_says_when_and_matches_headers():
-    """The tool must say when to call it, and repeat each printed header's rule verbatim."""
+    """A name match described as the answer makes the agent skip the card.
+
+    The description also has to repeat each printed header's recall rule verbatim,
+    or the header and the tool drift apart.
+    """
     import re
 
     from recall.tools import BAND_RECALL_RULES, RECALL_TRIGGER
@@ -505,6 +509,8 @@ def test_recall_tool_description_says_when_and_matches_headers():
     desc = schema["description"]
     assert RECALL_TRIGGER in desc
     assert "session_search" in desc
+    assert "pointer" in RECALL_TRIGGER
+    assert "mem-" in RECALL_TRIGGER
     for header in BAND_RECALL_RULES.values():
         assert header[3:] in desc
     assert "Channel 4" not in desc
