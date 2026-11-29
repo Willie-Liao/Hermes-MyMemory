@@ -289,6 +289,7 @@ def refresh_citing_month_rows(
     *,
     staging: Path | None = None,
     now: date | None = None,
+    index: Any = None,
 ) -> None:
     """Follow month evidence ids so a stamp does not scan every daily card.
 
@@ -296,6 +297,9 @@ def refresh_citing_month_rows(
     id that no month row cites. Fail-open: one bad month file does not abort
     the daily write. This does not add recall credit. Omit daily_id to
     refresh every row. Prose and the stored embedding stay as written.
+    A caller already holding a BlockIndex passes ``index`` so each evidence id
+    is a dict lookup on the just-stamped cards, not a resolve_id file open.
+    Pipeline-written evidence ids are exact, so the typo snap is not needed.
     """
     if os.environ.get("PYTEST_CURRENT_TEST") and not os.environ.get("RECALL_PERSIST_IN_TEST"):
         return
@@ -352,7 +356,10 @@ def refresh_citing_month_rows(
                     continue
                 cards = []
                 for evidence_id in evidence_ids:
-                    rec = resolve_id(evidence_id, staging=root)
+                    if index is not None:
+                        rec = index.get(evidence_id)
+                    else:
+                        rec = resolve_id(evidence_id, staging=root)
                     if rec is not None:
                         cards.append(dict(rec.parsed))
                 if _fill_row_from_cards(row, cards, procedure=procedure, now=now):
@@ -483,7 +490,7 @@ def _stamp_month_row(
         return None
     for evidence_id in evidence_ids:
         try:
-            refresh_citing_month_rows(evidence_id, staging=staging, now=now)
+            refresh_citing_month_rows(evidence_id, staging=staging, now=now, index=store)
         except Exception:
             continue
     return {key: target.get(key) for key in (*OPTIONAL_FIELDS, "importance")}
@@ -508,7 +515,8 @@ def stamp_recall_on_card(
     that cite the same card add 1, not 2.
     skip_month_refresh is set while a month row is crediting its own evidence,
     so the citing refresh runs once after that row is written instead of
-    against a half-updated file.
+    against a half-updated file. The citing refresh reuses the same index, so
+    month evidence strength reads the stamped cards without reopening files.
     """
     from .ids import BlockIndex, _FRONTMATTER_RE
 
@@ -569,7 +577,7 @@ def stamp_recall_on_card(
         seen.add(mem_id)
     if not skip_month_refresh:
         try:
-            refresh_citing_month_rows(mem_id, staging=staging, now=now)
+            refresh_citing_month_rows(mem_id, staging=staging, now=now, index=store)
         except Exception:
             return {key: parsed.get(key) for key in OPTIONAL_FIELDS}
     return {key: parsed.get(key) for key in OPTIONAL_FIELDS}

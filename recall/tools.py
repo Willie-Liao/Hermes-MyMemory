@@ -1271,10 +1271,13 @@ def expand_memory(
     *,
     staging: Path | None = None,
     index: BlockIndex | None = None,
+    adj: Mapping[str, Mapping[str, tuple[float, str, str]]] | None = None,
 ) -> str:
     """Inline a direct related neighbor's body so that card can be read without another recall.
 
     A two-hop or entity-overlap line stays an id. The opened card's own body is not repeated here.
+    ``adj`` lets one recall tool call share a single edge graph across seeds, so each
+    expand does not reload (or rebuild) edges.jsonl.
     """
     depth = min(int(depth or 0), MAX_DEPTH)
     root = staging_root(staging)
@@ -1291,8 +1294,8 @@ def expand_memory(
     if rec is None:
         return f"## Memory / expand  seed={id_or_key}  miss\n"
     seed_id = rec.block_id
-    edges = load_edges(root)
-    adj = adjacency(edges, min_weight=min_weight)
+    if adj is None:
+        adj = adjacency(load_edges(root, index=store), min_weight=min_weight)
     nodes = sorted(_neighborhood(seed_id, adj, depth))
     weights = []
     for u in nodes:
@@ -1629,7 +1632,16 @@ def _recall_then_expand(
     Entity channel pins the newest member first (June plugin), so expanding only that seed
     misses the August semicolon hops still listed further down. A channel=id chunk expands
     only the opened card: its related: ids already have bodies on that expand.
+
+    Order is recall -> expand -> stamp -> edges, all on one BlockIndex and one
+    adjacency. Each fresh BlockIndex parsed every daily card (~1.8s live), and a
+    stamp before expand made edges.jsonl stale so every expand rebuilt it. Stamps
+    only touch recall fields in frontmatter, never body or related, so the walk
+    sees the same graph either way. The closing load_edges rewrites edges.jsonl
+    from the shared index so the next call starts fresh.
     """
+    root = staging_root(staging)
+    store = BlockIndex(root)
     chunks = []
     expand_seeds: list[str] = []
     seen_seeds: set[str] = set()
@@ -1640,6 +1652,7 @@ def _recall_then_expand(
             staging=staging,
             time_from=time_from,
             time_to=time_to,
+            index=store,
         )
         chunks.append(chunk)
         if "channel=id" in chunk:
@@ -1663,20 +1676,25 @@ def _recall_then_expand(
     ids = expand_seeds
     if not ids:
         return found
-    root = staging_root(staging)
-    store = BlockIndex(root)
-    for seed in ids:
-        stamp_recall_on_card(seed, staging=root, credit=1.0, index=store)
+    adj = adjacency(load_edges(root, index=store), min_weight=min_weight)
     walked = []
     walked_seeds: list[str] = []
     for seed in ids[:8]:
-        blob = expand_memory(seed, depth=MAX_DEPTH, min_weight=min_weight, staging=staging)
+        blob = expand_memory(
+            seed,
+            depth=MAX_DEPTH,
+            min_weight=min_weight,
+            staging=staging,
+            index=store,
+            adj=adj,
+        )
         if "  miss" in blob.split("\n", 1)[0]:
             continue
         walked.append(blob)
         walked_seeds.append(seed)
+    for seed in ids:
+        stamp_recall_on_card(seed, staging=root, credit=1.0, index=store)
     if walked:
-        adj = adjacency(load_edges(root), min_weight=min_weight)
         credited = set(ids)
         for seed, blob in zip(walked_seeds, walked):
             weights: dict[str, float] = {}
@@ -1690,6 +1708,10 @@ def _recall_then_expand(
             for mid, added in neighbor_credits(weights).items():
                 stamp_recall_on_card(mid, staging=root, credit=added, index=store)
                 credited.add(mid)
+    try:
+        load_edges(root, index=store)
+    except Exception:
+        pass
     if not walked:
         return found
     return found.rstrip() + "\n\n" + "\n\n".join(walked)

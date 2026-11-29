@@ -2838,6 +2838,73 @@ def test_refresh_all_rows_copies_current_daily_union(tmp_path, monkeypatch):
     assert cleared.strength == 0
 
 
+def test_refresh_with_shared_index_skips_resolve_id(tmp_path, monkeypatch):
+    """A recall call already holding the cards must not reopen files per evidence id."""
+    from datetime import date
+
+    from monthly_schema import MonthlyPayload, MonthlyProcedure, MonthlyRange
+    from monthly_writer import load_month, write_month
+    from recall import ids
+    from recall.ids import BlockIndex
+    from recall.strength import refresh_citing_month_rows, strength_value
+
+    monkeypatch.setenv("RECALL_PERSIST_IN_TEST", "1")
+    when = date(2026, 11, 27)
+    staging = tmp_path / "memories" / "staging"
+    cited = "mem-2026-11-03-procedure-56C6619C7B64"
+    (staging / "daily" / "2026-11-03.md").write_text(
+        _daily_card(
+            cited,
+            importance=4,
+            keywords=(
+                "procedure_keywords:\n"
+                "  - canonical: parents\n"
+                "    originals:\n"
+                "      - 家长\n"
+            ),
+        ),
+        encoding="utf-8",
+    )
+    write_month(
+        MonthlyPayload(
+            key="2026-11",
+            range=MonthlyRange(start="2026-11-01", end="2026-11-30"),
+            key_procedures=(
+                MonthlyProcedure(
+                    id="mem-2026-11-key-procedure-aaaaaaaaaaaa",
+                    problem="parent reply",
+                    solution="write the facts",
+                    insight="still changes the next time",
+                    trigger="a parent needs a written response",
+                    evidence=(cited,),
+                    strength=0.0,
+                    recall_n=0.0,
+                ),
+            ),
+        )
+    )
+    store = BlockIndex(staging)
+
+    def _boom(*_a, **_k):
+        raise AssertionError("resolve_id must not run when an index is shared")
+
+    monkeypatch.setattr(ids, "resolve_id", _boom)
+    refresh_citing_month_rows(cited, staging=staging, now=when, index=store)
+    saved = load_month("2026-11").key_procedures[0]
+    assert [item["canonical"] for item in saved.procedure_keywords] == ["parents"]
+    assert saved.strength == round(
+        strength_value(
+            recall_n=0,
+            first_seen=None,
+            importance=saved.importance,
+            now=when,
+            evidence=[dict(store.get(cited).parsed)],
+        ),
+        4,
+    )
+    assert saved.strength != 0
+
+
 def test_refresh_is_idle_without_persist_flag(tmp_path, monkeypatch):
     """Pytest must not write a month file unless the stamp guard is explicitly open."""
     from monthly_schema import MonthlyPayload, MonthlyProcedure, MonthlyRange

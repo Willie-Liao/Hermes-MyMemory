@@ -141,10 +141,18 @@ def extract_edges(
     return edges, dangling
 
 
-def write_edges(staging: Path | None = None) -> tuple[Path, list[str]]:
-    """Write edges.jsonl; dangling weekly cites are logged, never stored as `to`."""
+def write_edges(
+    staging: Path | None = None,
+    *,
+    index: BlockIndex | None = None,
+) -> tuple[Path, list[str]]:
+    """Write edges.jsonl; dangling weekly cites are logged, never stored as `to`.
+
+    ``index`` lets a recall tool call that already parsed daily cards rebuild
+    edges without a second full daily scan (~1.8s on the live host).
+    """
     root = staging_root(staging)
-    edges, dangling = extract_edges(root)
+    edges, dangling = extract_edges(root, index=index)
     path = root / "edges.jsonl"
     with path.open("w", encoding="utf-8") as fh:
         for edge in edges:
@@ -154,12 +162,17 @@ def write_edges(staging: Path | None = None) -> tuple[Path, list[str]]:
     return path, dangling
 
 
-def load_edges(staging: Path | None = None) -> list[dict[str, Any]]:
+def load_edges(
+    staging: Path | None = None,
+    *,
+    index: BlockIndex | None = None,
+) -> list[dict[str, Any]]:
     """Read edges.jsonl so prefetch Band B does not rebuild two thousand edges every turn.
 
     Rewrite when the file is missing or older than daily cards, weekly sidecars,
     or entity_index.json. A read-only staging directory falls back to an in-memory
-    extract so prefetch still returns edges.
+    extract so prefetch still returns edges. A caller holding a ``BlockIndex``
+    passes it so a stale rebuild reuses those parsed cards instead of rescanning.
     """
     root = staging_root(staging)
     path = root / "edges.jsonl"
@@ -184,17 +197,17 @@ def load_edges(staging: Path | None = None) -> list[dict[str, Any]]:
         fresh = False
     if not fresh:
         try:
-            write_edges(root)
+            write_edges(root, index=index)
         except OSError:
-            edges, _dangling = extract_edges(root)
+            edges, _dangling = extract_edges(root, index=index)
             return edges
     if not path.is_file():
-        edges, _dangling = extract_edges(root)
+        edges, _dangling = extract_edges(root, index=index)
         return edges
     try:
         raw = path.read_text(encoding="utf-8")
     except OSError:
-        edges, _dangling = extract_edges(root)
+        edges, _dangling = extract_edges(root, index=index)
         return edges
     out: list[dict[str, Any]] = []
     for line in raw.splitlines():

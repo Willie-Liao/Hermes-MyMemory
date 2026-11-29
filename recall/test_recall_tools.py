@@ -258,6 +258,66 @@ def test_handle_tool_writes_strength_fields(tmp_path, monkeypatch):
     assert "first_seen:" in text
 
 
+_MIXED_QUERY = "记忆摘要相关的记忆有哪些？ also memory digest"
+
+
+def test_handle_tool_parses_daily_cards_once(tmp_path, monkeypatch):
+    """Every query piece, expand, stamp, and edge rewrite must share one BlockIndex."""
+    from recall import ids
+    from recall.lexical import rebuild_lexical
+
+    monkeypatch.setenv("RECALL_PERSIST_IN_TEST", "1")
+    write_fake_staging(tmp_path)
+    rebuild_lexical(tmp_path)
+    real = ids.load_blocks
+    calls = {"n": 0}
+
+    def _counting(*a, **k):
+        calls["n"] += 1
+        return real(*a, **k)
+
+    monkeypatch.setattr(ids, "load_blocks", _counting)
+    text = handle_tool("recall_memory", {"query": _MIXED_QUERY}, staging=tmp_path)
+    assert "depth=2" in text
+    assert calls["n"] == 1
+
+
+def test_handle_tool_expands_before_stamping(tmp_path, monkeypatch):
+    """A stamp before expand made edges.jsonl stale, so each expand rebuilt it."""
+    from recall import tools
+
+    monkeypatch.setenv("RECALL_PERSIST_IN_TEST", "1")
+    write_fake_staging(tmp_path)
+    order: list[str] = []
+    real_expand = tools.expand_memory
+    real_stamp = tools.stamp_recall_on_card
+
+    def _expand(*a, **k):
+        order.append("expand")
+        return real_expand(*a, **k)
+
+    def _stamp(*a, **k):
+        order.append("stamp")
+        return real_stamp(*a, **k)
+
+    monkeypatch.setattr(tools, "expand_memory", _expand)
+    monkeypatch.setattr(tools, "stamp_recall_on_card", _stamp)
+    handle_tool("recall_memory", {"query": "semicolon digest bug"}, staging=tmp_path)
+    assert "expand" in order and "stamp" in order
+    assert order.index("stamp") > max(i for i, s in enumerate(order) if s == "expand")
+
+
+def test_handle_tool_leaves_edges_fresh(tmp_path, monkeypatch):
+    """The closing edge write lets the next call skip a stale rebuild."""
+    monkeypatch.setenv("RECALL_PERSIST_IN_TEST", "1")
+    write_fake_staging(tmp_path)
+    handle_tool("recall_memory", {"query": SEED}, staging=tmp_path)
+    edges = tmp_path / "edges.jsonl"
+    assert edges.is_file()
+    newest = max(p.stat().st_mtime for p in (tmp_path / "daily").glob("*.md"))
+    assert edges.stat().st_mtime >= newest
+
+
 _REJECTED_ID = "mem-2026-08-21-fact-dddddddddddd"
 
 
