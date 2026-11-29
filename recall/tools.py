@@ -56,6 +56,36 @@ INDEX_TYPES = {"fact", "procedure", "decision", "event", "decision_constraint"}
 TIME_WIDEN_STAGES = (0, 3, 7)
 TIME_HIT_FLOOR = 3
 
+# Why: the agent only sees these printed headers, never the words "Band C" or
+# "Channel 4". Each header carries its own recall_memory argument rule, and the
+# tool description and system prompt are built from this same dict, so the
+# label the agent reads and the rule it follows cannot drift apart.
+BAND_RECALL_RULES: dict[str, str] = {
+    "recent_days": (
+        "## Memory / recent days (Band A) — recall: time_from=time_to=that date"
+    ),
+    "entity_index": (
+        "## Memory / entity index (Band B, last 7 days) — recall: "
+        "query=the key, or the printed mem- id"
+    ),
+    "cross_edges": (
+        "## Memory / cross-window edges (Band B) — recall: query=either mem- id"
+    ),
+    "weeks": (
+        "## Memory / weeks (Band C) — recall: a bullet's weekday -> "
+        "time_from=time_to=that date (Monday = the week's printed start), "
+        "not the week span; query may be an entities: name"
+    ),
+    "months": (
+        "## Month summaries (Band D) — recall: time_from/time_to = the printed "
+        "month range, or query=a preference/procedure mem- id"
+    ),
+    "guidance": (
+        "## Memory / recall  channel=monthly_guidance — already card text; "
+        "recall a mem- id only for evidence"
+    ),
+}
+
 BAND_FIDELITY_RULE = (
     "Date fidelity: real memory ids follow the format "
     "`mem-YYYY-MM-DD-<type>-<4-byte-hash>` (date + type + hash). "
@@ -1368,13 +1398,15 @@ def render_bands(
     Band C is four weeks of summary bullets plus ranges; entity names only on the older three
     so the newest week does not duplicate Band B. Band D is four month summaries with ranges.
     The day header still ends with ``blk ::`` so an empty staging tree returns no injection.
+    Section headers come from BAND_RECALL_RULES so each band names its recall arguments
+    where the agent reads the bullet.
     """
     root = staging_root(staging)
     store = BlockIndex(root)
     day0 = today or date.today()
     band_a_days = [(day0 - timedelta(days=i)) for i in range(0, 7)]
     daily = root / "daily"
-    a_lines = ["## Memory / recent days (wrap-up)"]
+    a_lines = [BAND_RECALL_RULES["recent_days"]]
     day_files: list[Path] = []
     for d in band_a_days:
         path = daily / f"{d.isoformat()}.md"
@@ -1394,7 +1426,7 @@ def render_bands(
 
     idx = load_entity_index(root)
     window = {d.isoformat() for d in band_a_days}
-    b_lines = ["## Memory / entity index (normalized, last 7 days)"]
+    b_lines = [BAND_RECALL_RULES["entity_index"]]
     rows = []
     for key, node in idx.items():
         days = [x for x in (node.get("days") or []) if x in window]
@@ -1421,7 +1453,7 @@ def render_bands(
     rows.sort()
     b_lines.extend(r[2] for r in rows[:12])
     b_lines.append("")
-    b_lines.append("## Memory / cross-window edges (out-of-day related)")
+    b_lines.append(BAND_RECALL_RULES["cross_edges"])
     edge_n = 0
     for edge in load_edges(root):
         if edge.get("type") != "related":
@@ -1437,7 +1469,7 @@ def render_bands(
         if edge_n >= 8:
             break
 
-    c_lines = ["## Memory / weeks"]
+    c_lines = [BAND_RECALL_RULES["weeks"]]
     weekly = root / "weekly"
     if weekly.is_dir():
         import sys
@@ -1523,40 +1555,60 @@ def render_bands(
     return text + BAND_FIDELITY_RULE
 
 
+RECALL_TRIGGER = (
+    "Call recall_memory before answering when the turn depends on something "
+    "not in this chat: a person, project, or thing named without context; "
+    "\"跟昨天一样\", \"上次那版\", \"like last time\"; what the user decided, "
+    "prefers, or how something was fixed before; or a memory header below "
+    "matches but you need the card body, exact day, or details. Skip it when "
+    "the injected memory already answers. Use session_search instead for the "
+    "exact wording of a past chat or which session said it."
+)
+
+_TIME_ARG_HINT = (
+    "one date from a Memory / recent days (Band A) line or a Memory / weeks "
+    "(Band C) bullet weekday, a Month summaries (Band D) printed range, or a "
+    "user-mentioned time — not the whole Memory / weeks (Band C) week span."
+)
+
 TOOL_SCHEMAS = [
     {
         "name": "recall_memory",
         "description": (
-            "Find memory cards by id, entity, or lexical match. Task-shaped turns "
-            "should use monthly preference/procedure guidance first; daily YAML "
-            "holds card bodies. For a Band C summary weekday, pass time_from and "
-            "time_to as that one civil ISO day (Monday = the week's printed start), "
-            "not the week span; a Band C entities: canonical name may be query. "
-            "After an embed hit the host locates the daily card (mem-id or one "
-            "civil day) through this same tool. "
-            "When a Band D month range matches, pass that block's printed ISO "
-            "start and end. The host always runs expand_memory "
+            "Look up the user's long-term memory cards: people, projects, "
+            "decisions, procedures, preferences, and events digested from earlier "
+            "days and chats. "
+            + RECALL_TRIGGER
+            + "\nInjected memory headers and the arguments each one maps to:\n"
+            # Same text as the printed headers (minus "## "), so header and tool agree.
+            + "\n".join(f"- {line[3:]}" for line in BAND_RECALL_RULES.values())
+            + "\nAn embed hit on a month, week, or day is filled through this same "
+            "call (mem- id or one civil day). The host always runs expand_memory "
             "on the first seed id after recall (depth 2). Do not call search_memory."
         ),
         "parameters": {
             "type": "object",
             "properties": {
-                "query": {"type": "string"},
+                "query": {
+                    "type": "string",
+                    "description": (
+                        "Entity name, topic, or the user's own phrase (any "
+                        "language). A printed mem- id opens that card directly."
+                    ),
+                },
                 "k": {"type": "integer", "default": 8},
                 "time_from": {
                     "type": "string",
                     "description": (
                         "Optional ISO date or datetime. Set together with time_to: "
-                        "one civil day from a Band C weekday, a Band D month range, "
-                        "or a user-mentioned time — not the full Band C week span."
+                        + _TIME_ARG_HINT
                     ),
                 },
                 "time_to": {
                     "type": "string",
                     "description": (
                         "Optional ISO date or datetime. Set together with time_from: "
-                        "one civil day from a Band C weekday, a Band D month range, "
-                        "or a user-mentioned time — not the full Band C week span."
+                        + _TIME_ARG_HINT
                     ),
                 },
             },

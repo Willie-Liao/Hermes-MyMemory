@@ -21,6 +21,7 @@ from recall.ids import BlockIndex, iso_week, staging_root
 from recall.l1 import search_l1
 from recall.normalize import load_entity_index
 from recall.tools import (
+    BAND_RECALL_RULES,
     INDEX_TYPES,
     _wrapup_for_path,
     recall_memory,
@@ -54,7 +55,7 @@ def time_band_paint(root: Path, today: date) -> dict[str, float]:
     daily = root / "daily"
 
     t0 = time.perf_counter()
-    a_lines = ["## Memory / recent days (wrap-up)"]
+    a_lines = [BAND_RECALL_RULES["recent_days"]]
     for d in band_a_days:
         path = daily / f"{d.isoformat()}.md"
         if not path.is_file():
@@ -74,7 +75,7 @@ def time_band_paint(root: Path, today: date) -> dict[str, float]:
     t0 = time.perf_counter()
     idx = load_entity_index(root)
     window = {d.isoformat() for d in band_a_days}
-    b_lines = ["## Memory / entity index (normalized, last 7 days)"]
+    b_lines = [BAND_RECALL_RULES["entity_index"]]
     rows = []
     for key, node in idx.items():
         days = [x for x in (node.get("days") or []) if x in window]

@@ -32,6 +32,17 @@ def test_week_band_no_truncated_brief(staging):
             raise AssertionError(line)
 
 
+def test_band_headers_carry_label_and_recall_rule(staging):
+    """Each printed band header names its band and its recall_memory arguments."""
+    from recall.tools import BAND_RECALL_RULES
+
+    text = render_bands(staging, today=date(2026, 8, 18))
+    for key in ("recent_days", "entity_index", "cross_edges", "weeks"):
+        header = BAND_RECALL_RULES[key]
+        assert header in text.splitlines(), header
+        assert "(Band " in header and "— recall:" in header
+
+
 def test_injection_budget_and_byte_stable(staging):
     import tiktoken
 

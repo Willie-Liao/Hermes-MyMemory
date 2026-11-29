@@ -912,13 +912,19 @@ def format_guidance_hits(hits: list[dict[str, Any]]) -> str:
     turns=N is on the header only when a short follow-up needed earlier lines.
     A single-line hit must keep the header the prefetch tests already match.
     Live strength is printed so the agent sees decay, not the value saved on the last stamp.
+    The header tail comes from BAND_RECALL_RULES so the agent reads these rows as card
+    text and does not re-recall them unless it needs evidence.
     """
+    from recall.tools import BAND_RECALL_RULES
+
     if not hits:
         return ""
     turns = max((int(hit.get("turns") or 1) for hit in hits), default=1)
-    header = "## Memory / recall  channel=monthly_guidance"
+    prefix, hint = BAND_RECALL_RULES["guidance"].split(" — ", 1)
+    header = prefix
     if turns >= 2:
         header += f"  turns={turns}"
+    header += f" — {hint}"
     lines = [header]
     for hit in hits:
         row = hit["row"]
@@ -967,7 +973,13 @@ def _paint_payload(payload) -> list[str]:
 
 
 def month_band(limit: int = 8, staging: Path | None = None) -> str:
-    """Paint month stories like weekly Band C, then bounded active D/P for first-turn guidance."""
+    """Paint month stories like weekly Band C, then bounded active D/P for first-turn guidance.
+
+    The header comes from BAND_RECALL_RULES so the agent sees which recall_memory
+    arguments a month row maps to; /monthly show keeps the bare human header.
+    """
+    from recall.tools import BAND_RECALL_RULES
+
     lines: list[str] = []
     for payload in list(_iter_payloads(staging))[:limit]:
         painted = _paint_payload(payload)
@@ -976,7 +988,7 @@ def month_band(limit: int = 8, staging: Path | None = None) -> str:
         lines.extend(painted)
     if not lines:
         return ""
-    return "## Month summaries\n" + "\n".join(lines)
+    return BAND_RECALL_RULES["months"] + "\n" + "\n".join(lines)
 
 
 def _slash_usage_line(result: dict, offset: int, started: float) -> str:

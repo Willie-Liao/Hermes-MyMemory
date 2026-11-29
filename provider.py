@@ -41,27 +41,35 @@ from .weekly import weekly_tools
 _SKIP_WRITE_CONTEXTS = frozenset({"cron", "subagent", "flush"})
 _BOOTSTRAPPED = False
 
+from recall.tools import RECALL_TRIGGER  # noqa: E402
+
+# Why: a band rule the agent cannot map to a visible header is never applied.
+# Every band is named by its printed header (which also carries its recall
+# arguments), and the trigger sentence comes first so the agent knows when to
+# recall before it reads how.
 _SYSTEM_PROMPT_BLOCK = (
-    "Digest recall bands (recent wrap-ups, entity index, week summaries with "
-    "ISO ranges, month stories as one dash per main story plus standing "
-    "preferences/procedures) inject once per civil day. Band B names are the "
-    "last-7-day daily entity index. Band C entities: lines on older weeks are "
-    "weekly.md canonical names, not card bodies. Matching preference "
-    "is a constraint; matching procedure is a reusable case. If no monthly "
-    "guidance admits, search daily decision/procedure cards only. For a "
-    "week-shaped question, read Band C summary bullets first; map a matching "
+    RECALL_TRIGGER + " "
+    "Injected memory sections (recent days, entity index, weeks, month "
+    "summaries) are summaries, not card bodies; each header names its band "
+    "and the recall_memory arguments it maps to. "
+    "Memory / entity index (Band B) keys are the last-7-day daily entity index. "
+    "Memory / weeks (Band C) entities: lines on older weeks are weekly.md "
+    "canonical names, not card bodies. Matching preference is a constraint; "
+    "matching procedure is a reusable case. If no monthly guidance admits, "
+    "search daily decision/procedure cards only. For a week-shaped question, "
+    "read Memory / weeks (Band C) summary bullets first; map a matching "
     "bullet's weekday (Monday = that week's printed start) to one civil ISO "
     "date and call recall_memory with time_from and time_to set to that day, "
-    "not the week span — optionally use a Band C canonical name as query. "
+    "not the week span — optionally use its entities: name as query. "
     "Prefer event cards in that day's dump; if a fact, procedure, or decision "
     "is needed, recall_memory a related: id or expand_memory on the event. "
-    "If Channel 4 (embed) locates a month, week, or daily match, the same "
+    "If an embed match locates a month, week, or daily match, the same "
     "recall_memory call fills the card via mem-id or that civil day. "
-    "If a month block matches, pass that block's printed ISO start and end. "
-    "Fetch mem- ids from that index with recall_memory / expand_memory; read "
-    "daily YAML for bodies. Do not treat weekly/*.md or monthly/*.md as the "
-    "card corpus. MEMORY.md and USER.md are already in the system prompt — do "
-    "not expect those hot files in the bands."
+    "If a Month summaries (Band D) block matches, pass that block's printed "
+    "ISO start and end. Fetch mem- ids from these sections with recall_memory "
+    "/ expand_memory; read daily YAML for bodies. Do not treat weekly/*.md or "
+    "monthly/*.md as the card corpus. MEMORY.md and USER.md are already in the "
+    "system prompt — do not expect those hot files in the bands."
 )
 
 

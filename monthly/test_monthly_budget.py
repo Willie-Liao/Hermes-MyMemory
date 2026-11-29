@@ -128,6 +128,10 @@ def test_month_band_and_expand(tmp_path, monkeypatch):
     )
     write_month(payload)
     band = month_band()
+    assert band.splitlines()[0] == (
+        "## Month summaries (Band D) — recall: time_from/time_to = the printed "
+        "month range, or query=a preference/procedure mem- id"
+    )
     assert "### 2026-08  2026-08-01..2026-08-31" in band
     assert "- Shipped weekly review retries (2026-W33)" in band
     assert "- Qixi card from drafting to sharing (2026-W34, 2026-W35)" in band

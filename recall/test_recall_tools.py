@@ -490,9 +490,29 @@ def test_recall_tool_schema_exposes_optional_time_bounds():
     assert "time_from" not in schema["parameters"]["required"]
     assert "time_to" not in schema["parameters"]["required"]
     assert "not the week span" in schema["description"]
-    assert "not the full Band C week span" in props["time_from"]["description"]
-    assert "not the full Band C week span" in props["time_to"]["description"]
+    assert "not the whole Memory / weeks (Band C) week span" in props["time_from"]["description"]
+    assert "not the whole Memory / weeks (Band C) week span" in props["time_to"]["description"]
     assert "that block's ISO start and end" not in schema["description"]
+
+
+def test_recall_tool_description_says_when_and_matches_headers():
+    """The tool must say when to call it, and repeat each printed header's rule verbatim."""
+    import re
+
+    from recall.tools import BAND_RECALL_RULES, RECALL_TRIGGER
+
+    schema = next(row for row in TOOL_SCHEMAS if row["name"] == "recall_memory")
+    desc = schema["description"]
+    assert RECALL_TRIGGER in desc
+    assert "session_search" in desc
+    for header in BAND_RECALL_RULES.values():
+        assert header[3:] in desc
+    assert "Channel 4" not in desc
+    for field in ("time_from", "time_to"):
+        assert not re.search(
+            r"(?<!\()Band [A-D]\b", schema["parameters"]["properties"][field]["description"]
+        )
+    assert schema["parameters"]["properties"]["query"]["description"]
 
 
 def test_recall_channel_embed_when_fts_misses(staging, monkeypatch):

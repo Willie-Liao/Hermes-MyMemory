@@ -177,29 +177,29 @@ def test_system_prompt_block_stable_and_no_index():
 
 
 def test_system_prompt_band_c_weekday_ladder_not_whole_week():
-    """Week-shaped turns map a Band C weekday to one civil day, not the week span."""
+    """Week-shaped turns map a weeks-header weekday to one civil day, not the week span."""
     text = MyMemoryProvider().system_prompt_block()
-    assert "read Band C summary bullets first" in text
+    assert "read Memory / weeks (Band C) summary bullets first" in text
     assert "Monday = that week's printed start" in text
     assert "not the week span" in text
     assert "weekly.md canonical names" in text
     assert "last-7-day daily entity index" in text
-    assert "If a month block matches, pass that block's printed ISO start and end." in text
-    assert "If Channel 4 (embed) locates" in text
+    assert "If a Month summaries (Band D) block matches, pass that block's printed" in text
+    assert "If an embed match locates" in text
     assert "If a week or month block matches the question" not in text
 
 
-def test_eval_prefetch_fallback_band_c_weekday_ladder():
-    """Eval copies the weekday→day ladder so it cannot import the Hermes provider."""
-    path = _HERMES_HOME.parent / "Mem_Eval" / "harness" / "answer.py"
-    text = path.read_text(encoding="utf-8")
-    assert "read Band C summary bullets first" in text
-    assert "Monday = that week's printed start" in text
-    assert "not the whole week span" in text
-    assert "weekly.md canonical names" in text
-    assert "last-7-day daily entity index" in text
-    assert "If embed locates a" in text
-    assert "If a week or month block matches the question" not in text
+def test_system_prompt_names_bands_by_visible_header():
+    """A rule naming a band the agent cannot see is never applied, and the trigger comes first."""
+    import re
+
+    from recall.tools import RECALL_TRIGGER
+
+    text = MyMemoryProvider().system_prompt_block()
+    assert text.startswith(RECALL_TRIGGER)
+    assert "跟昨天一样" in text
+    assert "Channel 4" not in text
+    assert not re.search(r"(?<!\()Band [A-D]\b", text)
 
 
 def test_prefetch_compose_no_prewrap(tmp_path, monkeypatch):
@@ -615,7 +615,7 @@ def test_recall_tool_schema_exposes_optional_time_bounds():
     assert "time_from" not in schema["parameters"]["required"]
     assert "time_to" not in schema["parameters"]["required"]
     assert "not the week span" in schema["description"]
-    assert "locates the daily card" in schema["description"]
+    assert "filled through this same call" in schema["description"]
     assert "that block's ISO start and end" not in schema["description"]
 
 
