@@ -992,8 +992,10 @@ def patch_sunday_evening_week(week_key: str) -> dict[str, Any]:
         (row for row in base.intra_day_thread if row.date == sunday),
         None,
     )
-    # Time window still drops pre-16:00 cards. Skip-known would block a repair
-    # when leftover ids are already in entities but Sunday is empty or a title stub.
+    # Pre-16:00 cards stay out, except a Sunday message saved by the midnight
+    # leftover (generated_at in [Monday 00:00, Monday 08:00)). Skip-known would
+    # block a repair when leftover ids are already in entities but Sunday is
+    # empty or a title stub.
     if _sunday_intra_is_stub_or_empty(sunday_intra):
         known = set()
     sliced = evening_daily_slice_text(

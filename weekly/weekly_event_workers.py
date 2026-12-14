@@ -566,32 +566,48 @@ def evening_daily_slice_text(
     before: datetime,
     known_ids: set[str],
 ) -> str:
-    """Accept a Sunday-evening message whose save stamp landed just after midnight.
+    """Keep a quiet Sunday's midnight leftover so close does not drop the day.
 
-    The 23:59 leftover finishes after 00:00 and writes generated_at then, so a
-    save-time-only window drops the card. Message time still inside 16:00–00:00
-    keeps it. valid_from is not a clock: restamping it made titles look like
-    Sunday while the daily still said Saturday.
+    Under 12 user messages the file is not written until the 23:59 flush, so
+    user_message_at is before 16:00 and generated_at falls just after 00:00.
+    The 16:00–00:00 window drops that card and the week closes empty. A
+    Sunday-evening message whose save stamp landed after midnight still uses
+    that window. valid_from is not a clock: restamping it made titles look
+    like Sunday while the daily still said Saturday.
     """
 
-    def _in_window(clock: datetime | None) -> bool:
+    def _align(clock: datetime | None) -> datetime | None:
+        """Put every stamp in the Sunday window's zone so a naive clock is not read as UTC."""
         if clock is None:
-            return False
+            return None
         if clock.tzinfo is None:
-            clock = clock.replace(tzinfo=after.tzinfo)
-        elif after.tzinfo is not None:
-            clock = clock.astimezone(after.tzinfo)
-        return after <= clock < before
+            return clock.replace(tzinfo=after.tzinfo)
+        if after.tzinfo is not None:
+            return clock.astimezone(after.tzinfo)
+        return clock
 
+    def _in_window(clock: datetime | None) -> bool:
+        aligned = _align(clock)
+        if aligned is None:
+            return False
+        return after <= aligned < before
+
+    leftover_end = before + timedelta(hours=8)
     kept: list[dict[str, Any]] = []
     for block in parse_blocks(text):
         fm = block.get("frontmatter") or {}
         mem_id = str(fm.get("id") or "").strip()
         if not mem_id or mem_id in known_ids:
             continue
-        saved = _parse_card_clock(fm.get("generated_at"))
-        said = _parse_card_clock(fm.get("user_message_at"))
-        if _in_window(saved) or _in_window(said):
+        saved = _align(_parse_card_clock(fm.get("generated_at")))
+        said = _align(_parse_card_clock(fm.get("user_message_at")))
+        quiet_sunday = (
+            said is not None
+            and saved is not None
+            and said.date() == after.date()
+            and before <= saved < leftover_end
+        )
+        if _in_window(saved) or _in_window(said) or quiet_sunday:
             kept.append(block)
     return "\n\n".join(_render_block(block) for block in kept)
 

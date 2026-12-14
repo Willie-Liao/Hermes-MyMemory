@@ -136,6 +136,44 @@ def test_evening_slice_keeps_message_time_when_save_is_after_midnight():
     assert "mem-monday" not in sliced
 
 
+def test_evening_slice_keeps_quiet_sunday_midnight_leftover():
+    """A Sunday under 12 messages is saved after 00:00 and must still enter the week."""
+    workers = _load_workers()
+    text = "\n".join(
+        [
+            _card(
+                "mem-quiet",
+                "2026-12-14T00:00:28+08:00",
+                "Beginning: quiet sunday; Course: x; Outcome: y",
+                user_message_at="2026-12-13T10:30:21+08:00",
+            ),
+            _card(
+                "mem-afternoon",
+                "2026-12-13T14:00:00+08:00",
+                "Beginning: afternoon gate; Course: x; Outcome: y",
+                user_message_at="2026-12-13T10:30:21+08:00",
+            ),
+            _card(
+                "mem-catchup",
+                "2026-12-14T08:00:00+08:00",
+                "Beginning: morning catch-up; Course: x; Outcome: y",
+                user_message_at="2026-12-13T10:30:21+08:00",
+            ),
+        ]
+    )
+    after = datetime(2026, 12, 13, 16, 0, tzinfo=SHANGHAI)
+    before = datetime(2026, 12, 14, 0, 0, tzinfo=SHANGHAI)
+    sliced = workers.evening_daily_slice_text(
+        text,
+        after=after,
+        before=before,
+        known_ids=set(),
+    )
+    assert "mem-quiet" in sliced
+    assert "mem-afternoon" not in sliced
+    assert "mem-catchup" not in sliced
+
+
 FRENCH_EVENT = (
     "---\n"
     "id: mem-2026-09-20-event-7CA79E55C57B\n"
