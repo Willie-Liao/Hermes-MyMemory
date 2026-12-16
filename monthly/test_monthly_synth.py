@@ -1549,6 +1549,8 @@ def test_guidance_tops_up_when_no_procedure_passed(tmp_path, monkeypatch):
     hits = rank_monthly_guidance("zzzz guidance probe", staging=tmp_path, limit=12)
     assert _counts(hits) == (10, 2)
     assert all(h["topup"] for h in hits if h["kind"] == "procedure")
+    automatic = rank_monthly_guidance("zzzz guidance probe", staging=tmp_path, limit=4, allow_topup=False)
+    assert _counts(automatic) == (4, 0)
 
 
 def test_guidance_miss_does_not_top_up(tmp_path, monkeypatch):

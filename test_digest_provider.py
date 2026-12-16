@@ -177,16 +177,11 @@ def test_system_prompt_block_stable_and_no_index():
 
 
 def test_system_prompt_band_c_weekday_ladder_not_whole_week():
-    """Week-shaped turns map a weeks-header weekday to one civil day, not the week span."""
+    """Keep implementation details out of the decision about when to retrieve."""
     text = MyMemoryProvider().system_prompt_block()
-    assert "read Memory / weeks (Band C) summary bullets first" in text
-    assert "Monday = that week's printed start" in text
-    assert "not the week span" in text
-    assert "weekly.md canonical names" in text
-    assert "last-7-day daily entity index" in text
-    assert "If a Month summaries (Band D) block matches, pass that block's printed" in text
-    assert "If an embed match locates" in text
-    assert "If a week or month block matches the question" not in text
+    assert "Band " not in text and "daily YAML" not in text
+    assert text.index("recall_memory") < text.index("file search")
+    assert "expand_memory" in text and "live roster" in text
 
 
 def test_system_prompt_names_bands_by_visible_header():

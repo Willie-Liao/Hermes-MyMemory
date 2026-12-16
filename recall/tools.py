@@ -7,6 +7,8 @@ duplicate and was rewound. Fail-open to date sort when the subgraph is a clique.
 from __future__ import annotations
 
 import math
+import time
+import uuid
 import re
 import sys
 from datetime import date, datetime, timedelta, timezone
@@ -56,10 +58,7 @@ INDEX_TYPES = {"fact", "procedure", "decision", "event", "decision_constraint"}
 TIME_WIDEN_STAGES = (0, 3, 7)
 TIME_HIT_FLOOR = 3
 
-# Why: the agent only sees these printed headers, never the words "Band C" or
-# "Channel 4". Each header carries its own recall_memory argument rule, and the
-# tool description and system prompt are built from this same dict, so the
-# label the agent reads and the rule it follows cannot drift apart.
+# Keep navigation hints beside the data, not in the shared retrieval policy.
 BAND_RECALL_RULES: dict[str, str] = {
     "recent_days": (
         "## Memory / recent days (Band A) — recall: time_from=time_to=that date"
@@ -661,9 +660,10 @@ def recall_memory(
     time_to: str | None = None,
     mode: str = "normal",
     _skip_scale_embed: bool = False,
+    _trace: dict[str, Any] | None = None,
     history: Sequence[tuple[float, str]] = (),
 ) -> str:
-    """Channel ladder: id → entity_key → fts5 → month/week/daily embed locate → l1.
+    """Keep explicit evidence lookup broad while automatic guidance selects only applicable cards.
 
     mode=guidance ranks monthly D/P first and falls back to daily decision/procedure
     only, so a task-shaped prefetch cannot inject events. Scale embed is skipped on
@@ -671,7 +671,10 @@ def recall_memory(
     """
     q = str(query or "").strip()
     root = staging_root(staging)
+    started = time.perf_counter()
     store = index or BlockIndex(root)
+    if _trace is not None and index is None:
+        _trace.setdefault("stages_ms", {})["index"] = round((time.perf_counter() - started) * 1000, 3)
     budget = SCOPE_BUDGETS.get(scope, SCOPE_BUDGETS[DEFAULT_SCOPE])
     # Finder k is the tool cap. Hybrid L2=4 is a prefetch budget; clamping here
     # hid the 08-12 cluster at ranks 53–55 of memorydigest.
@@ -688,7 +691,7 @@ def recall_memory(
             return format_id_block(rec)
 
     if str(mode or "normal").strip().casefold() == "guidance":
-        return _guidance_recall(q, k=cap, staging=root, store=store, history=history)
+        return _guidance_recall(q, k=cap, staging=root, store=store, history=history, trace=_trace)
 
     bounds = _parse_recall_bounds(time_from, time_to)
     timed: list[BlockRecord] = []
@@ -760,8 +763,12 @@ def recall_memory(
             return "\n".join(lines)
 
     if not semantic and embed_enabled(root):
+        embed_started = time.perf_counter()
         if not bounds and not _skip_scale_embed:
             loc = _scale_embed_locate(q, root)
+            if _trace is not None:
+                _trace["stages_ms"]["embedding"] = _trace["stages_ms"].get("embedding", 0) + round((time.perf_counter() - embed_started) * 1000, 3)
+                embed_started = time.perf_counter()
             if loc and loc[0] == "id":
                 return recall_memory(
                     loc[1],
@@ -771,7 +778,7 @@ def recall_memory(
                     valid_from=valid_from,
                     index=store,
                     mode=mode,
-                    _skip_scale_embed=True,
+                    _skip_scale_embed=True, _trace=_trace,
                 )
             if loc and loc[0] == "day":
                 return recall_memory(
@@ -784,10 +791,12 @@ def recall_memory(
                     time_from=loc[1],
                     time_to=loc[1],
                     mode=mode,
-                    _skip_scale_embed=True,
+                    _skip_scale_embed=True, _trace=_trace,
                 )
         live = [rec for rec in store.records if not _is_rejected(rec)]
         reranked = rerank_embed(q, live, k=cap)
+        if _trace is not None:
+            _trace["stages_ms"]["embedding"] = _trace["stages_ms"].get("embedding", 0) + round((time.perf_counter() - embed_started) * 1000, 3)
         if reranked:
             ids = _MEM_ID_RE.findall(str(reranked))
             if ids and not bounds and not _skip_scale_embed:
@@ -802,7 +811,7 @@ def recall_memory(
                         valid_from=valid_from,
                         index=store,
                         mode=mode,
-                        _skip_scale_embed=True,
+                        _skip_scale_embed=True, _trace=_trace,
                     )
             if not bounds:
                 return str(reranked)
@@ -851,10 +860,11 @@ def _daily_dp_from_vectors(
     store: BlockIndex,
     query_vec: Sequence[float],
     cache: Mapping[str, Any],
+    trace: dict[str, Any] | None = None,
     mean_dir: Sequence[float] | None = None,
     stored_centroids: Mapping[str, Sequence[float]] | None = None,
 ) -> str:
-    """On a monthly miss, score daily D/P in the same R2 space as the month path.
+    """Keep weak daily matches out of prefetch after the monthly gate rejects them.
 
     A separate raw-cosine floor let a daily card through after the month path
     had already rejected that similarity. A slotted procedure is the max of its
@@ -954,14 +964,13 @@ def _daily_dp_from_vectors(
             {
                 "rec": rec,
                 "s": combined,
-                "s_card": s_card,
+                "s_card": s_card, "s_use": s_use,
                 "via": via,
                 "rank": 0.8 * combined + 0.2 * (strength / 10.0),
                 "above": combined >= _GUIDANCE_COS_GATE_DAILY,
             }
         )
     above = [item for item in scored if item["above"]]
-    below = [item for item in scored if not item["above"]]
     if not above:
         return f"## Memory / recall  channel=miss  q={query}\n"
 
@@ -969,11 +978,10 @@ def _daily_dp_from_vectors(
         return (-item["rank"], -item["s_card"], item["rec"].block_id)
 
     above.sort(key=_order)
-    below.sort(key=_order)
     by_kind: dict[str, list[dict[str, Any]]] = {"decision": [], "procedure": []}
     for item in above:
         by_kind[item["rec"].item_type].append(item)
-    limit_n = max(1, int(k))
+    limit_n = min(4, max(1, int(k)))
     share = max(_GUIDANCE_KIND_FLOOR, min(_GUIDANCE_KIND_SHARE, limit_n // 2))
     chosen: dict[str, list[dict[str, Any]]] = {}
     for kind, rows in by_kind.items():
@@ -984,39 +992,19 @@ def _daily_dp_from_vectors(
     rest.sort(key=_order)
     room = limit_n - sum(len(rows) for rows in chosen.values())
     for item in rest[: max(room, 0)]:
-        item["spill"] = True
         chosen[item["rec"].item_type].append(item)
-    below_by_kind: dict[str, list[dict[str, Any]]] = {"decision": [], "procedure": []}
-    for item in below:
-        below_by_kind[item["rec"].item_type].append(item)
-
-    def _top_up(kind: str, other: str) -> None:
-        need = _GUIDANCE_KIND_FLOOR - len(chosen[kind])
-        if need <= 0:
-            return
-        spills = [item for item in chosen[other] if item.get("spill")]
-        for item in below_by_kind[kind]:
-            if need <= 0:
-                break
-            if spills:
-                chosen[other].remove(spills.pop())
-            elif (
-                sum(len(rows) for rows in chosen.values()) >= limit_n
-                and len(chosen[other]) > _GUIDANCE_KIND_FLOOR
-            ):
-                chosen[other].pop()
-            item["topup"] = True
-            chosen[kind].append(item)
-            need -= 1
-
-    _top_up("procedure", "decision")
-    _top_up("decision", "procedure")
-    body = [item for rows in (chosen["decision"], chosen["procedure"]) for item in rows if not item.get("topup")]
-    extra = [item for rows in (chosen["decision"], chosen["procedure"]) for item in rows if item.get("topup")]
-    body.sort(key=_order)
-    lines = [f"## Memory / recall  channel=daily_dp  q={query}"]
-    for item in (body + extra)[:limit_n]:
+    body = sorted(chosen["decision"] + chosen["procedure"], key=_order)
+    lines = ["## Memory / recall  channel=daily_dp"]
+    for item in body[:limit_n]:
         rec = item["rec"]
+        if trace is not None:
+            trace.update(outcome="hit", reason="daily_dp")
+            trace["selected"].append({
+                "id": rec.block_id, "channel": "daily_dp", "via": item["via"],
+                "scores": {"sim": item["s"], "card": item["s_card"], "event": item["s_use"]},
+                "rank": item["rank"], "threshold": _GUIDANCE_COS_GATE_DAILY,
+                "reason": "daily_vector_gate",
+            })
         lines.append(
             f"- {rec.block_id}  {rec.day} {_week(rec)}  {rec.item_type}  via={item['via']}  {one_line(rec.body, 80)}"
         )
@@ -1030,8 +1018,9 @@ def _guidance_recall(
     staging: Path,
     store: BlockIndex,
     history: Sequence[tuple[float, str]] = (),
+    trace: dict[str, Any] | None = None,
 ) -> str:
-    """Monthly D/P first; daily decision/procedure only on a monthly miss — never L1 or events.
+    """Avoid injecting unrelated events or quota fillers into a task's guidance.
 
     Encode the query once and reuse it for the month rows and, on a miss, the
     daily cards. A second encode, or a keyword hit that skips the event view,
@@ -1050,19 +1039,50 @@ def _guidance_recall(
         sys.path.insert(0, str(mdir))
     from monthly_actions import (
         _ACK_RE,
+        _PILE_SHORT_CHARS, _PILE_GAP_S, _PILE_MAX_TURNS,
         _GUIDANCE_KIND_FLOOR,
         _GUIDANCE_KIND_SHARE,
         format_guidance_hits,
         rank_monthly_guidance,
     )
 
+    from monthly_actions import _GUIDANCE_COS_GATE
+    trace = trace if trace is not None else {}
+    stages = trace.setdefault("stages_ms", {})
+    trace.update(selected=[], outcome="miss", reason="no_qualifying_card")
     if query and _ACK_RE.fullmatch(query):
+        trace.update(outcome="skipped", reason="acknowledgment")
         return f"## Memory / recall  channel=miss  q={query}\n"
+    # A standalone verb like “删掉” can pass the wrong gate before history is tried.
+    edit = re.compile(
+        r"^(?:请|帮我)?(?:把这|把那|这个|那个|再改|再写|重写|改成|删掉|不要|简单点|简短|再短|换个|"
+        r"rewrite\b|make (?:it|this)\b|remove (?:it|that|this)\b|shorter\b)", re.I
+    )
+    contextual = False
+    if history and len(query) <= _PILE_SHORT_CHARS and edit.match(query):
+        last = time.time()
+        for stamp, prior in history[:_PILE_MAX_TURNS - 1]:
+            if last - stamp > _PILE_GAP_S:
+                break
+            last = stamp
+            prior = prior.strip()
+            if not prior or prior == query or _ACK_RE.fullmatch(prior):
+                continue
+            if len(prior) <= _PILE_SHORT_CHARS and edit.fullmatch(prior):
+                continue
+            query = f"{prior}\n{query}"
+            contextual = True
+            break
+        history = ()
+    elif re.search(r"提醒|定时|安排会议|\b(?:remind|schedule)\b", query, re.I):
+        history = ()
     query_vec = None
     cache = None
     mean_dir = None
     stored_centroids = None
+    trace["contextual"] = contextual
     if embed_enabled(staging) and query:
+        started = time.perf_counter()
         try:
             from recall.embed_cache import _load_meta, load_cache, mean_direction
 
@@ -1082,10 +1102,14 @@ def _guidance_recall(
                 query_vec = list(encoded[0])
         except Exception:
             query_vec = None
+            trace["fallback_reason"] = "embedding_error"
+        stages["embedding"] = round((time.perf_counter() - started) * 1000, 3)
+    started = time.perf_counter()
     hits = rank_monthly_guidance(
         query,
         staging=staging,
-        limit=k,
+        limit=min(k, 4),
+        allow_topup=False,
         store=store,
         query_vec=query_vec,
         cache=cache,
@@ -1093,10 +1117,18 @@ def _guidance_recall(
         mean_dir=mean_dir,
         stored_centroids=stored_centroids,
     )
+    stages["monthly"] = round((time.perf_counter() - started) * 1000, 3)
     if hits:
+        trace.update(outcome="hit", reason="monthly_guidance", selected=[{
+            "id": str(h["row"].id), "channel": "monthly_guidance", "via": h["via"],
+            "reason": "contextual_followup" if contextual or h.get("turns") else "monthly_gate",
+            "scores": {key: h.get(key) for key in ("sim", "s_trig", "s_view", "s_use")},
+            "rank": h["rank"], "threshold": _GUIDANCE_COS_GATE,
+        } for h in hits])
         return format_guidance_hits(hits)
+    started = time.perf_counter()
     if query_vec is not None:
-        return _daily_dp_from_vectors(
+        result = _daily_dp_from_vectors(
             query,
             k=k,
             store=store,
@@ -1104,7 +1136,10 @@ def _guidance_recall(
             cache=cache or {},
             mean_dir=mean_dir,
             stored_centroids=stored_centroids,
+            trace=trace,
         )
+        stages["daily"] = round((time.perf_counter() - started) * 1000, 3)
+        return result
     allowed = {"decision", "procedure"}
     fts = search_lexical(query, k=k, staging=staging)
     scored: list[tuple[BlockRecord, float]] = []
@@ -1147,6 +1182,9 @@ def _guidance_recall(
         for i, rec in enumerate(embed_recs):
             scored.append((rec, 1.0 - (i / span)))
     if not scored:
+        stages["daily"] = round((time.perf_counter() - started) * 1000, 3)
+        if trace.get("fallback_reason"):
+            trace.update(outcome="error", reason=trace["fallback_reason"])
         return f"## Memory / recall  channel=miss  q={query}\n"
 
     ranked: list[tuple[BlockRecord, float, bool]] = []
@@ -1168,7 +1206,7 @@ def _guidance_recall(
     for item in ranked:
         if item[0].item_type in by_kind:
             by_kind[item[0].item_type].append(item)
-    limit_n = max(1, int(k))
+    limit_n = min(4, max(1, int(k)))
     share = max(_GUIDANCE_KIND_FLOOR, min(_GUIDANCE_KIND_SHARE, limit_n // 2))
     chosen: dict[str, list[tuple[BlockRecord, float, bool]]] = {}
     for kind, rows in by_kind.items():
@@ -1182,49 +1220,18 @@ def _guidance_recall(
     for rec, rank, _flag in rest[: max(room, 0)]:
         chosen[rec.item_type].append((rec, rank, True))
 
-    def _top_up(kind: str, other: str) -> None:
-        need = _GUIDANCE_KIND_FLOOR - len(chosen[kind])
-        if need <= 0 or not embed_enabled(staging):
-            return
-        have = {rec.block_id for rows in chosen.values() for rec, _r, _s in rows}
-        while need > 0:
-            pool = [
-                rec
-                for rec in store.records
-                if rec.item_type == kind and rec.block_id not in have and not _is_rejected(rec)
-            ]
-            reranked = rerank_embed(query, pool, k=need)
-            added = False
-            spills = [item for item in chosen[other] if item[2]]
-            for mid in _MEM_ID_RE.findall(str(reranked or "")):
-                if need <= 0:
-                    break
-                rec = store.get(mid)
-                if rec is None or rec.block_id in have or rec.item_type != kind:
-                    continue
-                have.add(rec.block_id)
-                if spills:
-                    chosen[other].remove(spills.pop())
-                elif (
-                    sum(len(rows) for rows in chosen.values()) >= limit_n
-                    and len(chosen[other]) > _GUIDANCE_KIND_FLOOR
-                ):
-                    chosen[other].pop()
-                chosen[kind].append((rec, -1.0, False))
-                need -= 1
-                added = True
-            if not added:
-                break
-
-    _top_up("procedure", "decision")
-    _top_up("decision", "procedure")
     pooled = chosen["decision"] + chosen["procedure"]
-    body = [item for item in pooled if item[1] >= 0]
-    extra = [item for item in pooled if item[1] < 0]
-    body.sort(key=lambda item: (-item[1], item[0].block_id))
-    ordered = (body + extra)[:limit_n]
-    lines = [f"## Memory / recall  channel=daily_dp  q={query}"]
+    ordered = sorted(pooled, key=lambda item: (-item[1], item[0].block_id))[:limit_n]
+    lines = ["## Memory / recall  channel=daily_dp"]
+    stages["daily"] = round((time.perf_counter() - started) * 1000, 3)
+    trace.update(outcome="hit", reason="daily_dp")
+    relevance_by_id = {rec.block_id: score for rec, score in scored}
     for rec, _rank, _spill in ordered:
+        trace["selected"].append({
+            "id": rec.block_id, "channel": "daily_dp", "via": "fts5" if fts_rows else "embed",
+            "scores": {"relevance": relevance_by_id[rec.block_id]}, "rank": _rank,
+            "threshold": None, "reason": "lexical_match" if fts_rows else "embedding_match",
+        })
         lines.append(
             f"- {rec.block_id}  {rec.day} {_week(rec)}  {rec.item_type}  {one_line(rec.body, 80)}"
         )
@@ -1560,23 +1567,17 @@ def render_bands(
 # the injected text states the recipient, wording, decision, or day. A line
 # that only names the same person is a pointer, so the card still has to be fetched.
 RECALL_TRIGGER = (
-    "If the injected memory already states the fact this answer needs "
-    "(the recipient, the wording, the decision, or the exact day), answer "
-    "from that line and do not call recall_memory. "
-    "A band line that only names the same person, project, or day is a "
-    "pointer, not the content: call recall_memory with the mem- id or the "
-    "date that line prints. "
-    "Cues to run that check include \"跟昨天一样\", \"上次那版\", \"like last "
-    "time\", and any question about what the user decided, prefers, or how "
-    "something was fixed before. "
-    "Use session_search instead for the exact wording of a past chat or "
-    "which session said it."
+    "Use facts already established in the conversation or supplied memory without "
+    "fetching them again. If that context does not already state a needed historical "
+    "detail, call recall_memory by topic, person, date or mem- ID. A name or date "
+    "alone is a pointer, not evidence. Use expand_memory for missing related evidence. "
+    "Use file search on memory files only if retrieval is insufficient or the original "
+    "source needs inspection. For exact past chat wording use session_search."
 )
 
 _TIME_ARG_HINT = (
-    "one date from a Memory / recent days (Band A) line or a Memory / weeks "
-    "(Band C) bullet weekday, a Month summaries (Band D) printed range, or a "
-    "user-mentioned time — not the whole Memory / weeks (Band C) week span."
+    "use the requested range or printed month range. For one weekday set both "
+    "bounds to its ISO date (Monday is the printed start), not the week span."
 )
 
 TOOL_SCHEMAS = [
@@ -1587,12 +1588,8 @@ TOOL_SCHEMAS = [
             "decisions, procedures, preferences, and events digested from earlier "
             "days and chats. "
             + RECALL_TRIGGER
-            + "\nInjected memory headers and the arguments each one maps to:\n"
-            # Same text as the printed headers (minus "## "), so header and tool agree.
-            + "\n".join(f"- {line[3:]}" for line in BAND_RECALL_RULES.values())
-            + "\nAn embed hit on a month, week, or day is filled through this same "
-            "call (mem- id or one civil day). The host always runs expand_memory "
-            "on the first seed id after recall (depth 2). Do not call search_memory."
+            + " For time_from and time_to, " + _TIME_ARG_HINT
+            + " Located cards are filled through this same call; related cards expand up to depth 2."
         ),
         "parameters": {
             "type": "object",
@@ -1686,8 +1683,9 @@ def _recall_then_expand(
     min_weight: float = 0.5,
     time_from: str | None = None,
     time_to: str | None = None,
+    trace: dict[str, Any] | None = None,
 ) -> str:
-    """Recall first, then expand listed seeds so hops do not depend on rank-1 or a second LLM tool.
+    """Share an index across hops so explicit evidence lookup avoids repeated full scans.
 
     Entity channel pins the newest member first (June plugin), so expanding only that seed
     misses the August semicolon hops still listed further down. A channel=id chunk expands
@@ -1701,7 +1699,13 @@ def _recall_then_expand(
     from the shared index so the next call starts fresh.
     """
     root = staging_root(staging)
+    trace = trace if trace is not None else {}
+    stages = trace.setdefault("stages_ms", {})
+    selected = trace.setdefault("selected", [])
+    started = time.perf_counter()
     store = BlockIndex(root)
+    stages["index"] = round((time.perf_counter() - started) * 1000, 3)
+    started = time.perf_counter()
     chunks = []
     expand_seeds: list[str] = []
     seen_seeds: set[str] = set()
@@ -1712,19 +1716,35 @@ def _recall_then_expand(
             staging=staging,
             time_from=time_from,
             time_to=time_to,
-            index=store,
+            index=store, _trace=trace,
         )
         chunks.append(chunk)
-        if "channel=id" in chunk:
+        match = re.search(r"channel=(\w+)", chunk.partition("\n")[0])
+        channel = match[1] if match else "unknown"
+        trace.setdefault("channels", []).append(channel)
+        if channel == "id":
             opened = re.search(r"(?m)^id: (\S+)", chunk)
             picked = [opened.group(1)] if opened else []
         else:
             picked = _ordered_ids(chunk)
+        # Only result rows count as evidence, never IDs echoed in a query or body.
+        scores = {m[4]: (int(m[1]), m[2], float(m[3])) for m in re.finditer(
+            r"(?m)^- rank=(\d+) +(bm25|cosine)=(-?\d+(?:\.\d+)?) +(\S+)", chunk)}
+        direct = set(scores) | set(re.findall(r"(?m)^- (\S+)", chunk))
         for seed in picked:
             if seed in seen_seeds:
                 continue
             seen_seeds.add(seed)
             expand_seeds.append(seed)
+            if channel == "id" or seed in direct:
+                position, metric, score = scores.get(seed, (None, None, None))
+                selected.append({
+                    "id": seed, "channel": channel, "via": channel,
+                    "scores": {metric: score} if metric else None, "rank": score,
+                    "position": position, "threshold": None,
+                    "reason": "direct_id" if channel == "id" else channel,
+                })
+    stages["search"] = round((time.perf_counter() - started) * 1000, 3)
     found = "\n\n".join(chunks)
     q0 = str(query or "").strip()
     asked = _MEM_ID_RE.findall(q0)
@@ -1736,6 +1756,7 @@ def _recall_then_expand(
     ids = expand_seeds
     if not ids:
         return found
+    started = time.perf_counter()
     adj = adjacency(load_edges(root, index=store), min_weight=min_weight)
     walked = []
     walked_seeds: list[str] = []
@@ -1752,6 +1773,11 @@ def _recall_then_expand(
             continue
         walked.append(blob)
         walked_seeds.append(seed)
+    stages["expansion"] = round((time.perf_counter() - started) * 1000, 3)
+    trace["expanded_ids"] = list(dict.fromkeys(
+        mid for blob in walked for mid in re.findall(r"(?m)^- π=\S+\s+(\S+)", blob)
+        if mid not in seen_seeds and _MEM_ID_RE.fullmatch(mid)))
+    started = time.perf_counter()
     for seed in ids:
         stamp_recall_on_card(seed, staging=root, credit=1.0, index=store)
     if walked:
@@ -1772,6 +1798,7 @@ def _recall_then_expand(
         load_edges(root, index=store)
     except Exception:
         pass
+    stages["stamping"] = round((time.perf_counter() - started) * 1000, 3)
     if not walked:
         return found
     return found.rstrip() + "\n\n" + "\n\n".join(walked)
@@ -1782,24 +1809,43 @@ def handle_tool(
     args: Mapping[str, Any] | None = None,
     *,
     staging: Path | None = None,
+    session_id: str = "",
+    turn_id: str | None = None,
 ) -> str:
-    """Chat/eval door: expand_memory is never the first step.
+    """Count each user-facing lookup once even when it triggers multiple internal searches.
 
     A lone expand_memory call is rewritten to recall(id_or_key) then expand so
     the model cannot PPR-walk before a find.
     """
     args = args or {}
-    if name == "recall_memory":
-        raw_from = args.get("time_from")
-        raw_to = args.get("time_to")
-        return _recall_then_expand(
-            str(args.get("query") or ""),
-            k=int(args.get("k") or 8),
-            staging=staging,
-            time_from=str(raw_from) if raw_from else None,
-            time_to=str(raw_to) if raw_to else None,
-        )
-    if name == "expand_memory":
-        q = str(args.get("id_or_key") or args.get("id") or args.get("query") or "")
-        return _recall_then_expand(q, staging=staging)
-    raise NotImplementedError(name)
+    if name not in {"recall_memory", "expand_memory"}:
+        raise NotImplementedError(name)
+    started = time.perf_counter()
+    trace = {"trace_id": uuid.uuid4().hex, "session_id": session_id, "turn_id": turn_id,
+             "mode": name, "outcome": "error", "reason": "lookup_failed",
+             "selected": [], "expanded_ids": [], "stages_ms": {}}
+    try:
+        if name == "recall_memory":
+            result = _recall_then_expand(
+                str(args.get("query") or ""), k=int(args.get("k") or 8), staging=staging,
+                time_from=str(args["time_from"]) if args.get("time_from") else None,
+                time_to=str(args["time_to"]) if args.get("time_to") else None, trace=trace,
+            )
+        else:
+            q = str(args.get("id_or_key") or args.get("id") or args.get("query") or "")
+            result = _recall_then_expand(q, staging=staging, trace=trace)
+        hit = any(c != "miss" for c in trace.get("channels", []))
+        trace.update(outcome="hit" if hit else "miss", reason="results" if hit else "no_match")
+        return result
+    finally:
+        try:
+            from worker_llm import record_worker_usage
+            record_worker_usage({
+                "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "plugin": "memory-recall", "purpose": name, "retrieval": trace,
+                "duration_ms": int((time.perf_counter() - started) * 1000),
+                "api_calls": 0, "cost_usd": 0.0, "total_tokens": 0,
+                "input_tokens": 0, "output_tokens": 0, "model": "",
+            })
+        except Exception:
+            pass  # Telemetry must never mask a tool result or its original error.

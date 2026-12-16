@@ -14,6 +14,7 @@ import os
 import sys
 import threading
 import time
+import uuid
 from collections import deque
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -50,32 +51,12 @@ from recall.tools import RECALL_TRIGGER  # noqa: E402
 # a later "bands are not card bodies, fetch whenever a fact is needed" line
 # wins over the earlier skip and refetches facts a wrap line already states.
 _SYSTEM_PROMPT_BLOCK = (
-    RECALL_TRIGGER + " "
-    "Injected memory sections (recent days, entity index, weeks, month "
-    "summaries) are summaries; each header names its band and the "
-    "recall_memory arguments it maps to. A summary line that states the asked "
-    "detail is the answer; a line that only names the person, project, or day "
-    "points to a card. "
-    "Memory / entity index (Band B) keys are the last-7-day daily entity index. "
-    "Memory / weeks (Band C) entities: lines on older weeks are weekly.md "
-    "canonical names, not card bodies. Matching preference is a constraint; "
-    "matching procedure is a reusable case. If no monthly guidance admits, "
-    "search daily decision/procedure cards only. For a week-shaped question, "
-    "read Memory / weeks (Band C) summary bullets first; map a matching "
-    "bullet's weekday (Monday = that week's printed start) to one civil ISO "
-    "date and call recall_memory with time_from and time_to set to that day, "
-    "not the week span — optionally use its entities: name as query. "
-    "Prefer event cards in that day's dump; if the bullet does not already "
-    "state the fact, procedure, or decision, recall_memory a related: id or "
-    "expand_memory on the event. "
-    "If an embed match locates a month, week, or daily match, the same "
-    "recall_memory call fills the card via mem-id or that civil day. "
-    "If a Month summaries (Band D) block matches, pass that block's printed "
-    "ISO start and end. When a card body is needed, fetch mem- ids from these "
-    "sections with recall_memory / expand_memory; read daily YAML for bodies. "
-    "Do not treat weekly/*.md or "
-    "monthly/*.md as the card corpus. MEMORY.md and USER.md are already in the "
-    "system prompt — do not expect those hot files in the bands."
+    RECALL_TRIGGER + "\n"
+    "Interpret follow-ups like 跟昨天一样 in context. Apply preferences and procedures "
+    "only when relevant; current instructions take precedence. They are not evidence "
+    "that an event occurred. Use an authoritative source for current data such as a "
+    "live roster. State uncertainty rather than inventing details. "
+    "MEMORY.md and USER.md are already in the system prompt."
 )
 
 
@@ -202,7 +183,7 @@ class MyMemoryProvider(MemoryProvider):
         self._user_turns.setdefault(sid, deque(maxlen=5)).append((time.time(), query))
 
     def prefetch(self, query: str, *, session_id: str = "") -> str:
-        """Compose Bands A–C plus weekly inject when those hooks would fire.
+        """Keep selection diagnostics separate from background memory and model input.
 
         Hermes wraps the return value; pre-wrapping ``<memory-context>`` would nest fences.
         Ledger ``duration_ms`` with ``api_calls=0`` so a slow embed is not blamed on digest LLM.
@@ -244,11 +225,16 @@ class MyMemoryProvider(MemoryProvider):
 
         # Stage 3: recall_memory
         t0_recall = time.perf_counter()
+        trace = {
+            "trace_id": uuid.uuid4().hex, "session_id": sid, "mode": "guidance",
+            "outcome": "skipped", "reason": "direct_id" if q else "empty",
+            "stages_ms": {}, "selected": [],
+        }
         history = self._history_for(sid, q)
         if q and not _MEM_ID_RE.search(q):
             try:
                 root = Path(digest.get_hermes_home()) / "memories" / "staging"
-                guided = recall_memory(q, staging=root, mode="guidance", history=history)
+                guided = recall_memory(q, staging=root, mode="guidance", history=history, _trace=trace)
                 head = (guided or "").split("\n", 1)[0]
                 if guided.strip() and "channel=miss" not in head:
                     parts.append(guided.strip())
@@ -256,7 +242,7 @@ class MyMemoryProvider(MemoryProvider):
                         _MEM_ID_RE.findall(guided)
                     )
             except Exception:
-                guided = None
+                trace.update(outcome="error", reason="guidance_failed", selected=[])
         self._record_turn(sid, q)
         t_recall = time.perf_counter() - t0_recall
 
@@ -268,10 +254,13 @@ class MyMemoryProvider(MemoryProvider):
         try:
             from .worker_llm import record_worker_usage
 
+            trace["stages_ms"].update(digest=round(t_digest * 1000, 3),
+                                      weekly=round(t_weekly * 1000, 3),
+                                      recall=round(t_recall * 1000, 3))
             record_worker_usage(
                 {
                     "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                    "plugin": "memory-prefetch",
+                    "plugin": "memory-prefetch", "retrieval": trace,
                     "purpose": "prefetch",
                     "model": "",
                     "config_model": "",
@@ -481,8 +470,8 @@ class MyMemoryProvider(MemoryProvider):
         if tool_name in {"recall_memory", "expand_memory"}:
             from recall.tools import handle_tool, _MEM_ID_RE
 
-            text = handle_tool(tool_name, args)
             sid = str(kwargs.get("session_id") or self._session_id or "")
+            text = handle_tool(tool_name, args, session_id=sid, turn_id=kwargs.get("turn_id"))
             ordered: list[str] = []
             for match in _MEM_ID_RE.findall(text or ""):
                 mem_id = match if isinstance(match, str) else match[0]

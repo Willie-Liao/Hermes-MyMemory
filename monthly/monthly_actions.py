@@ -384,6 +384,7 @@ def rank_monthly_guidance(
     limit: int = 8,
     store=None,
     scores_out: list[dict[str, Any]] | None = None,
+    allow_topup: bool = True,
     query_vec: Sequence[float] | None = None,
     cache: dict[str, Any] | None = None,
     history: Sequence[tuple[float, str]] = (),
@@ -391,7 +392,7 @@ def rank_monthly_guidance(
     mean_dir: Sequence[float] | None = None,
     stored_centroids: Mapping[str, Sequence[float]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Rank active monthly D/P in R2 space so a keyword hit can shrink procedures without hiding decisions.
+    """Rank active monthly D/P so prefetch can refuse weak cards without changing offline probes.
 
     Decisions that merely pass the gate must not fill the block and hide a procedure
     for this message. Each kind keeps up to half the slots, and a kind with fewer
@@ -893,8 +894,9 @@ def rank_monthly_guidance(
                 chosen[other].pop()
             chosen[kind].append(hit)
 
-    _top_up("procedure", "decision")
-    _top_up("decision", "procedure")
+    if allow_topup:
+        _top_up("procedure", "decision")
+        _top_up("decision", "procedure")
     chosen["decision"].sort(key=_tie)
     chosen["procedure"].sort(key=_procedure_order)
     ordered = chosen["decision"] + chosen["procedure"]

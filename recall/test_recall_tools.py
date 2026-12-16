@@ -184,8 +184,18 @@ def test_expand_ppr_order_and_depth_clamp(staging):
         assert min(pos1, pos2) < pos_o
 
 
-def test_handle_tool_id_expands_opened_card_once(staging):
+def test_handle_tool_id_expands_opened_card_once(staging, tmp_path, monkeypatch):
+    """Avoid duplicate usage rows for nested expansion and incidental related IDs."""
+    import json
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     text = handle_tool("recall_memory", {"query": SEED}, staging=staging)
+    rows = (tmp_path / "metrics" / "llm-usage.jsonl").read_text().splitlines()
+    assert len(rows) == 1
+    trace = json.loads(rows[0])["retrieval"]
+    assert [s["id"] for s in trace["selected"]] == [SEED]
+    assert trace["selected"][0]["channel"] == "id"
+    assert trace["expanded_ids"] and "Obstacle" not in rows[0]
+    assert min(trace["stages_ms"].values()) >= 0
     assert text.count("## Memory / expand") == 1
     assert "Obstacle: merge slots drifted" in text
     assert "Obstacle: extra commas in digest output" in text
@@ -490,20 +500,19 @@ def test_recall_tool_schema_exposes_optional_time_bounds():
     assert "time_from" not in schema["parameters"]["required"]
     assert "time_to" not in schema["parameters"]["required"]
     assert "not the week span" in schema["description"]
-    assert "not the whole Memory / weeks (Band C) week span" in props["time_from"]["description"]
-    assert "not the whole Memory / weeks (Band C) week span" in props["time_to"]["description"]
+    assert "not the week span" in props["time_from"]["description"]
+    assert "not the week span" in props["time_to"]["description"]
     assert "that block's ISO start and end" not in schema["description"]
 
 
 def test_recall_tool_description_says_when_and_matches_headers():
     """A name match described as the answer makes the agent skip the card.
 
-    The description also has to repeat each printed header's recall rule verbatim,
-    or the header and the tool drift apart.
+    Model-facing instructions should explain when to retrieve, not storage layout.
     """
     import re
 
-    from recall.tools import BAND_RECALL_RULES, RECALL_TRIGGER
+    from recall.tools import RECALL_TRIGGER
 
     schema = next(row for row in TOOL_SCHEMAS if row["name"] == "recall_memory")
     desc = schema["description"]
@@ -511,8 +520,7 @@ def test_recall_tool_description_says_when_and_matches_headers():
     assert "session_search" in desc
     assert "pointer" in RECALL_TRIGGER
     assert "mem-" in RECALL_TRIGGER
-    for header in BAND_RECALL_RULES.values():
-        assert header[3:] in desc
+    assert "Band " not in desc and "file search" in desc
     assert "Channel 4" not in desc
     for field in ("time_from", "time_to"):
         assert not re.search(
@@ -734,7 +742,7 @@ def test_embed_real_peak_keeps_two(staging, monkeypatch):
 
 
 def test_guidance_mode_monthly_preference_before_procedure(staging, monkeypatch):
-    """Monthly guidance uses cached D/P vectors; encode the query once when lexical is below 0.92."""
+    """Make both views qualify independently so ordering never depends on padding."""
 
     from recall.embed_cache import scale_block_id
 
@@ -746,7 +754,7 @@ def test_guidance_mode_monthly_preference_before_procedure(staging, monkeypatch)
         + "    kind: preference\n"
         + "    text: user prefers concise review summaries\n"
         + "    why_it_matters: still changes the next weekly review\n"
-        + "    context: when writing weekly review summaries\n"
+        + "    context: writing weekly review summaries\n"
         + "    exceptions: do not shorten quotes\n"
         + "    evidence: [mem-2026-08-05-decision-PREF]\n"
         + "    strength: 1.0\n"
@@ -1514,8 +1522,16 @@ def test_daily_guidance_splits_six_and_spills_to_decisions(tmp_path, monkeypatch
         rows.append({"id": mid, "bm25": -1.0})
     _guidance_rows(monkeypatch, rows)
     text = recall_memory("balance the kinds", staging=tmp_path, mode="guidance")
-    assert text.count("  decision  ") == 8
-    assert text.count("  procedure  ") == 4
+    assert text.count("  decision  ") == 2
+    assert text.count("  procedure  ") == 2
+    rows[:] = rows[:10]
+    trace = {}
+    text = recall_memory("balance", staging=tmp_path, mode="guidance", _trace=trace)
+    assert text.count("  decision  ") == len(trace["selected"]) == 4
+    assert all(hit["id"] in text and hit["rank"] is not None for hit in trace["selected"])
+    for rank, row in enumerate(rows, 1):
+        row.update(rank=rank, day="2026-08-01")
+    assert recall_memory("balance", staging=tmp_path).count("bm25=") > 4
 
 
 def test_daily_guidance_tops_up_the_short_kind(tmp_path, monkeypatch):
@@ -1537,12 +1553,12 @@ def test_daily_guidance_tops_up_the_short_kind(tmp_path, monkeypatch):
     monkeypatch.setattr("recall.embed._encode_texts", lambda texts: [])
     monkeypatch.setattr("recall.tools.rerank_embed", lambda *_a, **_k: extra)
     text = recall_memory("need both kinds", staging=tmp_path, mode="guidance")
-    assert text.count("  procedure  ") == 2
-    assert extra in text
+    assert text.count("  procedure  ") == 1
+    assert extra not in text
 
 
 def test_daily_guidance_asks_again_when_rerank_returns_one_card(tmp_path, monkeypatch):
-    """Gap pruning returns one card, so the floor must ask for the next one."""
+    """Avoid manufacturing guidance from unrelated cards or a standalone edit verb."""
     import sys
 
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "monthly"))
@@ -1565,8 +1581,20 @@ def test_daily_guidance_asks_again_when_rerank_returns_one_card(tmp_path, monkey
 
     monkeypatch.setattr("recall.tools.rerank_embed", _one)
     text = recall_memory("need two decisions", staging=tmp_path, mode="guidance")
-    assert text.count("  decision  ") == 2
-    assert first in text and second in text
+    assert text.count("  decision  ") == 0
+    assert pending == [first, second]
+    import time
+    from unittest.mock import Mock
+    monthly = Mock(return_value=[])
+    lexical = Mock(return_value=[])
+    monkeypatch.setattr("monthly_actions.rank_monthly_guidance", monthly)
+    monkeypatch.setattr("recall.tools.search_lexical", lexical)
+    anchor = "重写一条给家长的消息"
+    for q, expected in [("把这种结论全部删掉", True), ("周日提醒六年级班主任", False)]:
+        recall_memory(q, staging=tmp_path, mode="guidance", history=[(time.time(), anchor)])
+        assert (anchor in monthly.call_args.args[0]) is expected
+        assert monthly.call_args.args[0] == lexical.call_args.args[0]
+        assert monthly.call_args.args[0].count(q) == 1
 
 
 def test_daily_guidance_rank_uses_live_strength(tmp_path, monkeypatch):

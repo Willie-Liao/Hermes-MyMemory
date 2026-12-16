@@ -60,7 +60,14 @@ def test_prefetch_stamps_each_guidance_id_once_per_session(tmp_path, monkeypatch
         lambda *_a, **_k: guided,
     )
     host = provider.MyMemoryProvider()
+    import json
     host.prefetch("send the file", session_id="sess-1")
+    ledger = tmp_path / "metrics" / "llm-usage.jsonl"
+    row = json.loads(ledger.read_text().splitlines()[-1])
+    trace = row["retrieval"]
+    assert trace["session_id"] == "sess-1" and trace["trace_id"]
+    assert set(trace["stages_ms"]) >= {"digest", "weekly", "recall"}
+    assert "send the file" not in json.dumps(row)
     text = daily.joinpath("2026-08-09.md").read_text(encoding="utf-8")
     assert "recall_n" not in text
     host.sync_turn("send the file", "done", session_id="sess-1")
@@ -79,6 +86,16 @@ def test_prefetch_stamps_each_guidance_id_once_per_session(tmp_path, monkeypatch
     host._stamp_thread.join(timeout=2)
     text = daily.joinpath("2026-08-09.md").read_text(encoding="utf-8")
     assert "recall_n: 2" in text
+
+    from unittest.mock import Mock
+    monkeypatch.setattr("recall.tools.recall_memory", Mock(side_effect=ValueError("sensitive message")))
+    assert host.prefetch("private question", session_id="sess-3") == ""
+    last = ledger.read_text().splitlines()[-1]
+    assert json.loads(last)["retrieval"]["outcome"] == "error"
+    assert "private question" not in last and "sensitive message" not in last
+    monkeypatch.setattr("recall.tools.recall_memory", Mock(return_value=guided))
+    monkeypatch.setattr("MyMemory.worker_llm.record_worker_usage", Mock(side_effect=OSError()))
+    assert mem_id in host.prefetch("send the file", session_id="sess-4")
 
 
 def _provider(monkeypatch, tmp_path):
