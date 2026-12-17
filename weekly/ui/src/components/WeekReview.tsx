@@ -129,7 +129,7 @@ interface WeekReviewProps {
   statusRefreshTrigger: number;
 }
 
-/** Keep applicability visible while reviewers inspect or edit the card's actual payload. */
+/** Keep stored scope visible in the card's YAML so review does not mistake missing data for universal applicability. */
 export default function WeekReview({ 
   status, 
   onRefresh,
@@ -1585,6 +1585,12 @@ export default function WeekReview({
                                     op.kind === 'edit' &&
                                     (op.after.id === block.id || op.before.id === block.id),
                                 );
+                                const hasCompatibilityFrontmatter =
+                                  ['decision', 'procedure'].includes(block.type);
+                                const yamlFrontmatter = formatStagingFrontmatter(block);
+                                const yaml = hasCompatibilityFrontmatter && !block.compatibility
+                                  ? `${yamlFrontmatter.slice(0, -3)}compatibility: not generated\n---`
+                                  : yamlFrontmatter;
 
                                 return (
                                   <div 
@@ -2020,27 +2026,9 @@ export default function WeekReview({
                                           </div>
                                         ) : (
                                           <BodyFirstYamlScroll
-                                            yaml={formatStagingFrontmatter(block)}
+                                            yaml={yaml}
                                             body={block.body}
                                           />
-                                        )}
-                                        {(['decision', 'decision_constraint', 'procedure'].includes(block.type)) && (
-                                          <section aria-label="Compatibility" className="rounded border border-slate-800 p-2 text-xs text-slate-300">
-                                            <h4 className="font-semibold">Compatibility</h4>
-                                            {block.compatibility ? (
-                                              <dl className="grid gap-1 sm:grid-cols-2">
-                                                {(['task', 'audience', 'situation', 'intent', 'constraints', 'exclusions'] as const).map((key) => {
-                                                  const value = block.compatibility?.[key];
-                                                  return <div key={key}>
-                                                    <dt className="capitalize text-slate-400">{key}</dt>
-                                                    <dd>{Array.isArray(value)
-                                                      ? (value.length ? <ul className="list-disc pl-4">{value.map((item, i) => <li key={i}>{item}</li>)}</ul> : 'None')
-                                                      : (value === 'any' ? 'Unrestricted' : (value ?? 'Unknown'))}</dd>
-                                                  </div>;
-                                                })}
-                                              </dl>
-                                            ) : <p>Not yet assessed</p>}
-                                          </section>
                                         )}
                                       </div>
                                       

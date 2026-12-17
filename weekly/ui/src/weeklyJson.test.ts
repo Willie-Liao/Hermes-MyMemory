@@ -79,5 +79,12 @@ describe('Chronicle source wiring', () => {
     expect(weekReview).not.toContain('spans?mode=list');
     expect(weekReview).not.toContain('mode=validate');
   });
+
+  it('shows missing compatibility as a frontmatter placeholder, not a separate panel', () => {
+    const weekReview = readFileSync(join(root, 'components/WeekReview.tsx'), 'utf8');
+    expect(weekReview).toContain('compatibility: not generated');
+    expect(weekReview).not.toContain('aria-label="Compatibility"');
+    expect(weekReview).not.toContain('Not yet assessed');
+  });
 });
 
