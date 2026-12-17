@@ -393,6 +393,7 @@ def rank_monthly_guidance(
     stored_centroids: Mapping[str, Sequence[float]] | None = None,
     compatibility_check=None,
     mean_resolved: bool = False,
+    scope_candidates=None,
 ) -> list[dict[str, Any]]:
     """Keep weak or inapplicable monthly guidance out of prefetch without changing offline probes.
 
@@ -737,7 +738,13 @@ def rank_monthly_guidance(
             # are where the weight shows up. A fourth hit does not add more.
             capped = min(int(keyword_n), 3)
             hit["rank"] = sim + 0.12 * (capped / 3.0) ** 2
-        if sim >= _GUIDANCE_COS_GATE:
+        if sim < _GUIDANCE_COS_GATE and scope_candidates is not None and scope_candidates(
+            f"month:{payload.key}:{row.id}", getattr(row, "compatibility", None)
+        ):
+            hit["via"] = "compatibility"
+            hit["rank"] += 0.8 * (_GUIDANCE_COS_GATE - sim)
+            passed.append(hit)
+        elif sim >= _GUIDANCE_COS_GATE:
             passed.append(hit)
         else:
             below[kind].append(hit)

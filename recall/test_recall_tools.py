@@ -797,10 +797,7 @@ def test_guidance_mode_monthly_preference_before_procedure(staging, monkeypatch)
     def _stub_encode(texts):
         """Catch per-card encoding without depending on network or the local model."""
         encodes.append(texts)
-        q = texts[0] if texts else ""
-        if "review summaries" in q:
-            return [[1.0, 0.0]]
-        return [[0.0, 1.0]]
+        return [[1.0, 0.0] if "review summaries" in text else [0.0, 1.0] for text in texts]
 
     def _stub_meta():
         """Keep the test deterministic across workstation cache snapshots."""
@@ -823,6 +820,60 @@ def test_guidance_mode_monthly_preference_before_procedure(staging, monkeypatch)
     assert "channel=fts5" not in text
     assert reads == [1]
     assert encodes == [["writing weekly review summaries"]]
+
+    monkeypatch.setenv("MYMEMORY_CONTEXTUAL_GUIDANCE", "structured")
+    monkeypatch.setenv("MYMEMORY_EMBED_FORCE", "1")
+    monkeypatch.setenv("HERMES_HOME", str(staging.parent))
+    from recall.tools import _guidance_recall
+
+    store = BlockIndex(staging)
+    for _ in range(2):
+        trace = {}
+        _guidance_recall("writing weekly review summaries", staging=staging, store=store,
+                         k=4, trace=trace)
+    assert trace["contextual_cache"]["snapshot"] == "hit"
+    assert trace["contextual_cache"]["raw_vector"] == "hit"
+    assert reads == [1, 1]
+    assert encodes == [["writing weekly review summaries"]] * 2
+    # A repeat only reuses the interpretation when the same session and actual
+    # history match; a different session must generate its own profile.
+    calls = []
+    from recall.tools import _CONTEXT_MODEL
+
+    def infer(prompt, **options):
+        """Exercise the cache contract without sending test text to a provider."""
+        assert options["required_model"] == _CONTEXT_MODEL
+        calls.append(prompt)
+        return {"served_model": _CONTEXT_MODEL, "tool_args": {
+            "rewrite": "writing weekly review summaries", "compatibility": {
+                "task": "review summaries", "intent": "concise summary", "audience": None,
+                "situation": None, "constraints": [], "exclusions": [],
+            },
+        }}
+
+    monkeypatch.setattr("worker_llm.run_worker_llm_oneshot", infer)
+    import time
+
+    history = ((time.time() - 1, "Summarize the review"),)
+    for sid in ("a", "a", "b"):
+        trace = {"session_id": sid}
+        _guidance_recall("writing weekly review summaries", staging=staging, store=store,
+                         k=4, trace=trace, history=history)
+        if len(calls) == 1 and trace["contextual_cache"]["profile"] == "hit":
+            assert trace["contextual_cache"]["field_misses"] == 0
+    assert len(calls) == 2
+    assert reads == [1, 1]
+    from recall.embed_cache import _cache_root
+
+    cache_root = _cache_root()
+    cache_root.mkdir(parents=True, exist_ok=True)
+    (cache_root / "embed-cache-meta.json").write_text("{}", encoding="utf-8")
+    trace = {}
+    _guidance_recall("writing weekly review summaries", staging=staging, store=store, k=4, trace=trace)
+    assert trace["contextual_cache"]["snapshot"] == "build"
+    assert trace["contextual_cache"]["raw_vector"] == "hit"
+    assert reads == [1, 1, 1]
+    monkeypatch.delenv("MYMEMORY_CONTEXTUAL_GUIDANCE")
     miss = recall_memory("unrelated weather chat", staging=staging, mode="guidance")
     assert "channel=miss" in miss
 

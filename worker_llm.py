@@ -2122,8 +2122,12 @@ def run_worker_llm_oneshot(
     teach_schema: bool = True,
     timeout_s: float | None = None,
     max_retries: int | None = None,
+    required_model: str | None = None,
 ) -> dict[str, Any]:
-    """One chat.completions call. No nested Hermes AIAgent.
+    """Keep bounded worker calls out of the nested Hermes agent loop.
+
+    Exact-model experiments can refuse a misconfigured lane before sending any
+    conversation data, and verify the served model before using the response.
 
     A changing tool list misses the provider prompt cache, so a caller that
     repeats one prompt can pass ``tool_menu`` and vary only ``force_tool_name``.
@@ -2142,6 +2146,8 @@ def run_worker_llm_oneshot(
     provider = str(plugin_runtime.get("provider") or "").strip()
     model = str(plugin_runtime.get("model") or "").strip()
     provider, model = _maybe_k2_worker(provider, model)
+    if required_model and model != required_model:
+        return {"failed": True, "llm_issue": "model_mismatch", "model": model, "api_calls": 0}
     force = str(force_tool_name or "").strip() or None
     schema = dict(tool_schema or {})
     if force and not str(schema.get("name") or "").strip():
@@ -2334,7 +2340,7 @@ def run_worker_llm_oneshot(
                 except Exception as exc:
                     last_exc = exc
                     transport_exc = exc
-                    if wire == "litellm" or _quota_exhausted(exc):
+                    if required_model or wire == "litellm" or _quota_exhausted(exc):
                         break
                     verdict = _reasoning_wire_rejection(exc, controls_sent=effort is not None)
                     if verdict == "floor" and effort == "off":
@@ -2358,6 +2364,8 @@ def run_worker_llm_oneshot(
                         break
                     break
             if resp is None:
+                if required_model:
+                    return _fail_record(transport_exc, model)
                 if (
                     attempt == 0
                     and _xiaomi_worker_lane(provider, model)
@@ -2424,7 +2432,7 @@ def run_worker_llm_oneshot(
                 )
 
             def _needs_bump(choice: Any, captured_row: Mapping[str, Any], body: Mapping[str, Any]) -> bool:
-                if token_bumps >= 2:
+                if required_model or token_bumps >= 2:
                     return False
                 current = int(body.get("max_tokens") or max_tokens)
                 nxt = min(current * 2, ceiling)
@@ -2441,7 +2449,7 @@ def run_worker_llm_oneshot(
                 return False
 
             choice = _first_reply_choice(resp)
-            if choice is None and wire != "litellm" and not fallback_wire:
+            if choice is None and not required_model and wire != "litellm" and not fallback_wire:
                 try:
                     resp, sent, effort = _litellm_once(int(sent.get("max_tokens") or max_tokens))
                     fallback_wire = "litellm"
@@ -2476,7 +2484,7 @@ def run_worker_llm_oneshot(
                 if teach_schema
                 else ""
             )
-            if schema_error and not schema_taught:
+            if schema_error and not schema_taught and not required_model:
                 schema_taught = True
                 sent["messages"] = [
                     *list(sent.get("messages") or messages),
@@ -2505,7 +2513,8 @@ def run_worker_llm_oneshot(
                 captured["failed"] = True
                 captured["final_response"] = schema_error
             elif (
-                create_kwargs.get("tools")
+                not required_model
+                and create_kwargs.get("tools")
                 and not _usable(captured)
                 and not fallback_wire
                 and wire != "litellm"
@@ -2567,6 +2576,10 @@ def run_worker_llm_oneshot(
             captured["failed"] = bool(captured.get("failed"))
             captured["duration_ms"] = _elapsed_ms()
             captured["model"] = model or config_model
+            if required_model:
+                captured["served_model"] = _msg_field(resp, "model")
+                if captured["served_model"] != required_model:
+                    captured.update(failed=True, llm_issue="served_model_mismatch", tool_args=None)
             captured["effort_sent"] = effort_sent
             captured["floor_source"] = floor_source
             captured["fallback_wire"] = fallback_wire

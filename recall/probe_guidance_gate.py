@@ -2141,6 +2141,39 @@ def main(argv: list[str] | None = None) -> None:
     """Keep legacy aggregate probes separate from the labelled precision/coverage check."""
     args = _parse_args(list(sys.argv[1:] if argv is None else argv))
     _install_plugin(args.plugin)
+    if args.mode == "contextual-replay":
+        from scripts.eval_recall_sufficiency import _GUIDANCE_PAIRS
+        from recall.tools import BlockIndex, recall_memory
+
+        if os.environ.get("MYMEMORY_ISOLATED_REPLAY") != "1":
+            raise SystemExit("Refusing to run a live replay without an isolated replay home")
+        staging = _home() / "memories" / "staging"
+        mode = os.environ.get("MYMEMORY_CONTEXTUAL_GUIDANCE", "baseline")
+        # Keep the frozen index shared when isolating recall stage costs from
+        # prefetch's unrelated index construction. Full-path runs can opt out.
+        index_cache = BlockIndex(staging) if os.environ.get("MYMEMORY_REPLAY_INDEX") == "resident" else None
+        prior = {
+            "family_recipient": "Help me draft a message about a student's classroom behavior.",
+            "recall_workflow": "I'm improving the MyMemory assistant.",
+            "evening_study": "I am considering studying on my own after work.",
+        }
+        repeat = int(os.environ.get("MYMEMORY_REPLAY_REPEATS", "3"))
+        for family, domain, card_id, pairs in _GUIDANCE_PAIRS[args.split]:
+            for index, pair in enumerate(pairs, 1):
+                for positive, query in zip((True, False), pair):
+                    for run in range(repeat):
+                        trace: dict[str, Any] = {"session_id": f"replay:{family}:{index}:{positive}"}
+                        history = ((time.time() - 15, prior[family]),) if family in prior else ()
+                        started = time.perf_counter()
+                        recall_memory(query, staging=staging, mode="guidance", history=history,
+                                      index=index_cache, _trace=trace)
+                        print(json.dumps(dict(arm=mode, family=family, domain=domain, pair=index,
+                                              positive=positive, repeat=run, expected_id=card_id,
+                                              selected=trace.get("selected", []), checks=trace.get("compatibility", []),
+                                              outcome=trace.get("outcome"), cache=trace.get("contextual_cache", {}),
+                                              stages=trace.get("stages_ms", {}),
+                                              ms=round((time.perf_counter() - started) * 1000, 3))), flush=True)
+        return
     if args.mode == "compatibility":
         from scripts.eval_recall_sufficiency import _GUIDANCE_PAIRS
         from recall.tools import recall_memory
