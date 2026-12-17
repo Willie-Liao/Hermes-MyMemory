@@ -97,6 +97,67 @@ CONTROLS: list[dict[str, str]] = [
 ]
 
 
+# Synthetic request pairs labelled against staged card scope, never against retrieval scores.
+# Keep whole task families and their source cards on one side of the split.
+_GUIDANCE_PAIRS = {
+    "calibration": (
+        ("monthly_merge", "software", "mem-2026-06-key-procedure-126733cd42a9", (
+            ("Merge related daily memories into a monthly procedure.", "Merge these two columns in a spreadsheet."),
+            ("把每日记忆整合成一条月度操作步骤。", "把两张图片拼起来。"),
+            ("How should the monthly memory reduction reuse daily source evidence?", "How should I reduce the size of an image?"),
+        )),
+        ("school_rubric", "school", "mem-2026-10-key-decision-20a0e30a566b", (
+            ("Help me design a student assessment rubric.", "What is the definition of an assessment rubric?"),
+            ("如何拟定学生作业的评分标准？", "帮我找上次给学生的分数。"),
+            ("Revise the grading criteria for this student assignment.", "Revise the spacing of this document without changing its text."),
+        )),
+        ("dinner_invitation", "personal", "mem-2026-06-key-decision-3320f75e6886", (
+            ("Help me decide whether to decline a dinner invitation to protect my health and study time.", "Help me report a school incident that occurred at dinner."),
+            ("别人约我聚餐，但我需要休息和学习，要怎么婉拒？", "聚餐时有人受伤，请帮我写事故报告。"),
+            ("Weigh a social meal against my evening study and health commitments.", "Translate the phrase 'dinner invitation' literally."),
+        )),
+    ),
+    "heldout": (
+        ("family_recipient", "school", "mem-2026-12-key-decision-7e816ed9851b", (
+            ("Draft a teacher email to parents about a classroom concern.", "Draft an email to teachers about a comment made by parents."),
+            ("Write a professional school email to families about a student's behavior.", "Write an internal email about student behavior, not to families."),
+            ("帮我给家长写一封邮件，说明学生在校情况。", "帮我写给同事的邮件，提一下家长说了什么。"),
+            ("Write a calm incident follow-up for families at the school.", "Write a calm incident follow-up for the school principal, not for families."),
+            ("As the teacher, email the parents about this concern.", "As the teacher, email the admin team; the parents only reported the concern."),
+            ("请给家长发一封语气专业的学生事件邮件。", "请给老师发邮件，不要发给家长。"),
+            ("Send families a clear, tactful school follow-up.", "Explain the word families in one sentence."),
+            ("Prepare a parent-facing email about the incident at school.", "Prepare an incident summary for my own records, not for parents."),
+            ("Write a short email to parents explaining what happened in class.", "Delete the conclusion from this draft: Arrive at noon. In conclusion, be on time."),
+            ("帮我写给学生家长的后续说明邮件。", "上个任务是给家长写信。新任务：计算 12 乘以 6。"),
+        )),
+        ("recall_workflow", "software", "mem-2026-12-key-procedure-6e15cda5774e", (
+            ("How should an assistant retrieve a detail missing from its injected memory?", "What does the English word recall mean?"),
+            ("Design a flow for looking up evidence when preloaded memories are insufficient.", "Design a logo for a memory-card manufacturer."),
+            ("当自动注入的记忆不够时，助理如何主动查询证据？", "请把‘查询记忆’翻译成西班牙语。"),
+            ("Plan the assistant's explicit memory lookup when context omits the decisive fact.", "Give me the exact time of an event, without workflow advice."),
+            ("How should my memory assistant choose when to search for a missing source detail?", "My memory assistant is mentioned in the draft. Fix its punctuation only."),
+            ("Fix a recall flow that stops after prefetch despite a missing detail.", "Fix the background color of the recall button."),
+            ("Review the steps for active retrieval from memory after the context proves incomplete.", "Review the spelling in this text: active retrieval from memory."),
+            ("让记忆助手在摘要缺少关键事实时调用检索工具。", "解释手机内存和存储空间的区别。"),
+            ("What retrieval sequence should the memory plugin use when the summary can't answer?", "Write a prose conclusion about the value of having a good memory."),
+            ("Help the assistant decide when to run a memory lookup rather than assume the prefetch is enough.", "Previous task: repair recall. New task: calculate compound interest."),
+        )),
+        ("evening_study", "personal", "mem-2026-06-key-procedure-23ac8e3abf2a", (
+            ("Help me set up a personal evening study routine.", "Write a Grade 6 assignment deadline reminder for the class."),
+            ("Design a nightly self-study habit I can keep after work.", "Schedule a reminder for students to submit an assignment."),
+            ("帮我规划下班后的晚间自学流程。", "提醒六年级学生明天前交作业。"),
+            ("How should I organize what I learn during my own evening study sessions?", "What time does the evening study room close?"),
+            ("I want a repeatable routine for learning after dinner.", "Send the team a reminder about its end-of-day deadline."),
+            ("How can I structure my nightly study so I make steady progress?", "Explain what a study usually means in scientific writing."),
+            ("给我一个每天晚上自己学习的固定安排。", "帮老师安排今晚的家长会提醒。"),
+            ("Build me a recurring self-study plan for weekday evenings.", "Set up a recurring reminder for Grade 6 homework submission."),
+            ("Help me turn my after-work study sessions into a sustainable habit.", "Help me shorten a notice that happens to mention studying after work."),
+            ("I keep putting off studying at night; help me plan a routine for myself.", "Forget the prior study discussion; this is a new task: convert 5 km to meters."),
+        )),
+    ),
+}
+
+
 def _hermes_agent() -> Path:
     """Prefer the checkout the last probes imported, then the installed agent.
 

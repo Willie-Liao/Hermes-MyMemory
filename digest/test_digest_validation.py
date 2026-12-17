@@ -1084,7 +1084,7 @@ def test_dirty_accept_worker_does_not_touch_daily_file(tmp_path, monkeypatch):
 
 
 def test_well_formed_block_validates_and_passes_worker_gate(tmp_path, monkeypatch):
-    """Strict Step-1 gate: valid content must clear validation in a detail worker."""
+    """Let valid scoped decisions pass the YAML worker gate but reject newly emitted legacy scope."""
     digest = _load_digest()
     monkeypatch.setattr(digest, "get_hermes_home", lambda: tmp_path)
 
@@ -1096,7 +1096,8 @@ def test_well_formed_block_validates_and_passes_worker_gate(tmp_path, monkeypatc
         extra=(
             "confidence: explicit\n"
             "related: [mem-2026-06-26-local-fact]\n"
-            "supersedes: [mem-2026-06-25-old-event]"
+            "supersedes: [mem-2026-06-25-old-event]\n"
+            "compatibility: {task: null, audience: null, situation: null, intent: null, constraints: [], exclusions: []}"
         ),
     )
     assert digest._validate_digest_content(well_formed) == []
@@ -1114,6 +1115,16 @@ def test_well_formed_block_validates_and_passes_worker_gate(tmp_path, monkeypatc
 
     assert isinstance(result, digest.ValidatedWorkerResult)
     assert "supersedes:" in result.content
+    assert result.blocks[0]["compatibility"]["task"] is None
+
+    legacy = "\n".join(line for line in well_formed.splitlines() if not line.startswith("compatibility:"))
+    assert digest._validate_digest_content(legacy) == []
+    monkeypatch.setattr(digest, "_invoke_digest_llm", lambda prompt, platform: legacy)
+    rejected = digest._run_validated_worker(
+        "decision", prompt, session_id="s1", run_id="r2", platform="cli"
+    )
+    assert isinstance(rejected, digest.WorkerFailure)
+    assert any("compatibility" in err for err in rejected.errors)
 
 
 def _event_block_for_related(

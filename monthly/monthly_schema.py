@@ -190,6 +190,7 @@ class MonthlyDecision:
     importance: int = 3
     recall_n: float = 0.0
     last_recall_at: str = ""
+    compatibility: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         _require_concise_note(self.why_it_matters, "why_it_matters")
@@ -239,6 +240,7 @@ class MonthlyProcedure:
     importance: int = 3
     recall_n: float = 0.0
     last_recall_at: str = ""
+    compatibility: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         _require_concise_note(self.insight, "insight")
@@ -535,6 +537,7 @@ def payload_to_dict(payload: MonthlyPayload) -> dict[str, Any]:
                 "importance": row.importance,
                 "recall_n": row.recall_n,
                 "last_recall_at": row.last_recall_at,
+                **({"compatibility": row.compatibility} if row.compatibility is not None else {}),
             }
             for row in payload.key_decisions
         ],
@@ -569,6 +572,7 @@ def payload_to_dict(payload: MonthlyPayload) -> dict[str, Any]:
                 "importance": row.importance,
                 "recall_n": row.recall_n,
                 "last_recall_at": row.last_recall_at,
+                **({"compatibility": row.compatibility} if row.compatibility is not None else {}),
             }
             for row in payload.key_procedures
         ],

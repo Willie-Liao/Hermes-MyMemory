@@ -70,6 +70,7 @@ def test_submit_and_patch_schemas_enums():
 
 
 def test_submit_operations_schema_exposes_nested_merge_slots():
+    """Keep submit and retry schemas aligned so neither can omit guidance scope."""
     schema = digest_tools.submit_operations_schema()
     op_item = schema["parameters"]["properties"]["operations"]["items"]
     assert "properties" not in op_item
@@ -113,7 +114,13 @@ def test_submit_operations_schema_exposes_nested_merge_slots():
         if branch["properties"]["operation"]["const"] == "merge"
     )
     for nest in ("event", "procedure", "decision", "fact"):
-        assert nest in patch_merge["properties"]
+        assert patch_merge["properties"][nest] == props[nest]
+        assert patch["parameters"]["properties"]["operation_patch"]["properties"][nest] == props[nest]
+        if nest in {"procedure", "decision"}:
+            assert "compatibility" in props[nest]["required"]
+            assert props[nest]["properties"]["compatibility"] == digest_tools.COMPATIBILITY_SCHEMA
+        else:
+            assert "compatibility" not in props[nest]["properties"]
     assert "create" not in digest_tools.OP_ENUM
 
 
@@ -1008,6 +1015,7 @@ def test_bare_colon_entity_is_quoted_on_read_and_rewrite():
 
 
 def _sample_digest_blocks_payload() -> dict:
+    """Exercise valid extraction and patching without relying on legacy scope omission."""
     return {
         "blocks": [
             {
@@ -1032,6 +1040,8 @@ def _sample_digest_blocks_payload() -> dict:
                 "kind": "Decision",
                 "subject": "user",
                 "ruling": "Phase-1 uses one merged tool; Phase-2 dedup stays separate",
+                "compatibility": {"task": "Run memory digest", "audience": None, "situation": None,
+                                  "intent": None, "constraints": [], "exclusions": []},
                 "confidence": "explicit",
                 "importance": 4,
                 "related": ["tmp-e1"],
@@ -1401,6 +1411,47 @@ def _three_keywords():
         {"canonical": "book", "originals": []},
         {"canonical": "remind", "originals": ["提醒"]},
     ]
+
+
+def test_daily_compatibility_round_trips_for_both_guidance_kinds():
+    """Prevent structured scope from disappearing between extraction and a daily rewrite."""
+    import yaml
+
+    digest = _load("digest")
+    scope = {
+        "task": "Draft a reminder: 成绩提交",
+        "audience": "Grade 6 teachers",
+        "situation": None,
+        "intent": "Request action",
+        "constraints": ["Deadline is known"],
+        "exclusions": [],
+    }
+    for kind, slots in (
+        ("procedure", {"obstacle": "notes were scattered", "solution": "use a checklist",
+                       "procedure_keywords": _three_keywords()}),
+        ("decision", {"kind": "Preference", "subject": "User", "ruling": "prefers concise reminders"}),
+    ):
+        schema = digest_tools.submit_schema(kind)["parameters"]
+        assert "compatibility" in schema["properties"]
+        assert "compatibility" in schema["required"]
+        assert "compatibility" in digest_tools._flat_block_variant(kind)["required"]
+        legacy = dict(slots, type=kind, confidence="high", importance=3)
+        assert any("compatibility" in err for err in digest_tools.accept_phase1_args({"blocks": [legacy]})[1])
+        malformed = dict(legacy, compatibility={"constraints": "not a list"})
+        args = dict(slots, compatibility=scope, confidence="high", importance=3)
+        valid = dict(args, type=kind)
+        assert not digest_tools.accept_phase1_args({"blocks": [valid]})[1]
+        dirty = digest_tools.clamp_blocks_importance_dirty({"blocks": [legacy, malformed, valid]})
+        assert dirty["blocks"] == [dict(valid, importance=digest_tools.IMPORTANCE_DIRTY)]
+        assert not digest_tools.validate_worker_tool_args(kind, args)
+        assert any("compatibility" in err for err in digest_tools.validate_worker_tool_args(
+            kind, dict(args, compatibility={"constraints": "not a list"})
+        ))
+        rendered = digest_tools.render_worker_yaml_from_args(kind, args, session_id="s1", today="2026-09-15")
+        _, raw, body = rendered.split("---", 2)
+        parsed = yaml.safe_load(raw)
+        assert parsed["compatibility"] == scope
+        assert yaml.safe_load(digest._render_digest_block(parsed, body).split("---", 2)[1])["compatibility"] == scope
 
 
 def test_procedure_keywords_reject_two_and_round_trip():

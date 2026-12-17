@@ -388,8 +388,17 @@ def _validate_merge_nests(
     op: Operation,
     *,
     blocks_by_id: Mapping[str, Mapping[str, Any]] | None,
+    scope_only: bool = False,
+    require_exact_scope: bool = False,
 ) -> list[str]:
-    """Reject a merge nest that would store more than six procedure canonicals.
+    """Let the proposer reconcile scope without dropping explicit restrictions.
+
+    The proposer judges semantic compatibility; this guard checks the shape,
+    unknown/unrestricted markers and literal prerequisites and exceptions.
+    Code-owned merges have no semantic judgment and require exact scope.
+
+    Apply checks scope again against the live board because legacy callers and
+    exhausted retries can reach writeback without passing proposal validation.
 
     A pool already over six must name exactly five canonicals from those cards.
     Keeping the union would hand recall a grab bag the phase-2 pick was supposed
@@ -408,6 +417,55 @@ def _validate_merge_nests(
                 absorbed = blocks_by_id.get(str(absorbed_id))
                 if absorbed is not None:
                     absorbed_blocks.append(absorbed)
+
+    guidance_type = survivor_type or (present[0] if len(present) == 1 else "")
+    if guidance_type in {"decision", "procedure"}:
+        nest = getattr(op, guidance_type, None) or {}
+        scope = nest.get("compatibility") if isinstance(nest, dict) else None
+        if not isinstance(scope, Mapping) or validate_worker_tool_args is None:
+            errors.append(f"merge.{guidance_type}: compatibility is required; merge only regenerated cards")
+        else:
+            errors.extend(
+                f"merge.{guidance_type}: {err}"
+                for err in validate_worker_tool_args(guidance_type, nest, require_compatibility=True)
+                if err.startswith("compatibility")
+            )
+            prefix = f"merge.{guidance_type}: compatibility"
+            sources = [survivor, *absorbed_blocks] if survivor is not None else []
+            if (scope_only and survivor is None) or (survivor is not None and (
+                len(absorbed_blocks) != len(op.absorbed_ids)
+                or any(
+                    err.startswith("compatibility")
+                    for block in sources
+                    for err in validate_worker_tool_args(guidance_type, block, require_compatibility=True)
+                )
+            )):
+                errors.append(f"{prefix} must be complete and valid on every source card; keep them separate")
+            elif sources and not errors:
+                source_scopes = [block["compatibility"] for block in sources]
+                if require_exact_scope:
+                    if any(source != scope for source in source_scopes):
+                        errors.append(f"{prefix} must match exactly for a code-owned merge")
+                else:
+                    for field in ("task", "audience", "situation", "intent"):
+                        values = [source[field].strip().casefold() if source[field] is not None else None
+                                  for source in source_scopes]
+                        merged_value = scope[field].strip().casefold() if scope[field] is not None else None
+                        has_specific = any(value not in (None, "any") for value in values)
+                        if has_specific and merged_value in (None, "any"):
+                            errors.append(f"{prefix}.{field} must preserve specific source scope, not null or any")
+                        elif not has_specific:
+                            expected = None if None in values else "any"
+                            if merged_value != expected:
+                                errors.append(f"{prefix}.{field} must stay {expected!r} when no source is specific")
+                    for field in ("constraints", "exclusions"):
+                        expected_items = {item for source in source_scopes for item in source[field]}
+                        if set(scope[field]) != expected_items or len(scope[field]) != len(expected_items):
+                            errors.append(f"{prefix}.{field} must preserve the union of source entries verbatim")
+    elif any("compatibility" in (getattr(op, key) or {}) for key in present):
+        errors.append("merge compatibility is only allowed on decisions and procedures")
+    if scope_only:
+        return errors
 
     if survivor_type and survivor_type in MERGE_NEST_KEYS:
         if survivor_type not in present:
@@ -607,7 +665,7 @@ def apply_operation(
     operation: Operation | Mapping[str, Any],
     blocks: Iterable[Mapping[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Apply one already-validated operation without writing a seventh canonical.
+    """Protect the live board from stale merge scopes and oversized keyword pools.
 
     When the procedure cards already have more than six canonicals, only a
     five-name pick from those cards replaces the list. An invalid pick leaves
@@ -632,6 +690,8 @@ def apply_operation(
             target["status"] = DROPPED_STATUS
         return result
     if op.operation == "merge":
+        if _validate_merge_nests(op, blocks_by_id=by_id, scope_only=True):
+            return result
         replacements = {absorbed: op.survivor_id for absorbed in op.absorbed_ids}
         survivor = by_id.get(op.survivor_id)
         absorbed_blocks = [by_id[item] for item in op.absorbed_ids if item in by_id]
@@ -665,6 +725,7 @@ def apply_operation(
                         "supersedes",
                         "participants",
                         "procedure_keywords",
+                        "compatibility",
                     }:
                         continue
                     if key not in survivor or survivor[key] in (None, ""):
@@ -690,6 +751,8 @@ def apply_operation(
                 candidate = getattr(op, nest_type, None)
                 if isinstance(candidate, dict) and candidate:
                     nest = candidate
+            if nest is not None and nest_type in {"decision", "procedure"}:
+                survivor["compatibility"] = copy.deepcopy(nest["compatibility"])
             if nest is not None and render_body_from_slots is not None:
                 survivor["body"] = _truncate_body(
                     render_body_from_slots(nest_type, nest)
@@ -985,7 +1048,7 @@ def build_update_operations(
     *,
     id_factory: Callable[[], str] | None = None,
 ) -> list[Operation]:
-    """Emit creates plus same-file supersede so leftover on-disk pointers still overwrite.
+    """Keep same-file overwrite behavior without auto-merging guidance of unknown scope.
 
     Clock Phase-2 loads the whole today file with new_blocks empty; without an
     existing-board scan those pointers would never become apply operations.
@@ -1024,7 +1087,11 @@ def build_update_operations(
             }
             if nest_slots is not None and survivor_type in MERGE_NEST_KEYS:
                 merge_kwargs[survivor_type] = nest_slots
-            operations.append(Operation("merge", **merge_kwargs))
+            merge = Operation("merge", **merge_kwargs)
+            if not _validate_merge_nests(
+                merge, blocks_by_id=existing_by_id, scope_only=True, require_exact_scope=True,
+            ):
+                operations.append(merge)
             continue
         if block_id in existing_by_id:
             # Existing identity is the only ID an input block may preserve.
@@ -1596,7 +1663,7 @@ def _merge_into_nest_slots(
     survivor: Mapping[str, Any],
     survivor_type: str,
 ) -> dict[str, Any] | None:
-    """Build Option A nest from survivor body for code-owned merge_into."""
+    """Keep the code-owned duplicate path on the same scope contract as model merges."""
     stype = survivor_type.strip().lower()
     if stype not in MERGE_NEST_KEYS:
         return None
@@ -1604,6 +1671,8 @@ def _merge_into_nest_slots(
     slots: dict[str, Any] = {}
     if parse_rendered_body_slots is not None:
         slots = dict(parse_rendered_body_slots(stype, body))
+    if stype in {"decision", "procedure"} and "compatibility" in survivor:
+        slots["compatibility"] = copy.deepcopy(survivor["compatibility"])
     if validate_worker_slot_args is not None and not validate_worker_slot_args(
         stype, slots
     ):
@@ -1617,7 +1686,7 @@ def _merge_into_nest_slots(
         }
     if stype == "procedure":
         return _with_procedure_keywords(
-            {"obstacle": body or ".", "solution": "."},
+            {**slots, "obstacle": body or ".", "solution": "."},
             survivor,
             stype,
         )
@@ -1627,6 +1696,7 @@ def _merge_into_nest_slots(
         else:
             ruling = "."
         return {
+            **slots,
             "kind": "Decision",
             "subject": "user",
             "ruling": ruling,
@@ -1647,9 +1717,9 @@ def prepare_operations(
     soft_merge_threshold: int = 15,
     fail_on_dropped_merge: bool = False,
 ) -> tuple[list[Operation], Path]:
-    """Build/validate operations with dry-run composition + standalone decay.
+    """Keep unsafe scope merges out of the commit even if proposal retries are exhausted.
 
-    On exhaustion with a last usable proposal, accept it dirty (audit-stored)
+    On exhaustion with an otherwise usable proposal, accept it dirty (audit-stored)
     rather than raising — digest continues. Phase-2 sets fail_on_dropped_merge
     so a merge the sanitizer threw away, including a later empty "no merge",
     is not stored as a keep-all success.
@@ -1785,6 +1855,9 @@ def prepare_operations(
             run_id=run_id,
         )
     if last_usable is not None:
+        scope_errors = [err for err in last_errors if re.search(r": merge(?:\.(?:decision|procedure):)? compatibility\b", err)]
+        if scope_errors:
+            raise ValueError("model merges were invalid: " + "; ".join(scope_errors[:3]))
         unrepaired = bool(dropped) or (
             bool(invalid_merge_reasons)
             and not any(op.operation in {"merge", "supersede"} for op in last_usable)

@@ -93,6 +93,18 @@ describe('staging frontmatter display', () => {
     assert.equal(bareYaml.includes('generated_at:'), false);
   });
 
+  it('preserves canonical compatibility frontmatter on decisions and procedures', () => {
+    const scope = { task: 'Draft: 成绩提交', audience: 'any', situation: null, intent: 'Request action', constraints: ['A, B'], exclusions: [] };
+    for (const kind of ['decision', 'procedure']) {
+      const input = `---\nid: mem-test\ntype: ${kind}\ncompatibility: ${JSON.stringify(scope)}\n---\nExisting body`;
+      const card = parseMDBlock(input, 'daily.md')[0];
+      assert.deepEqual(card.compatibility, scope);
+      const saved = stringifyMDBlock(card);
+      assert.deepEqual(parseMDBlock(saved, 'daily.md')[0]?.compatibility, scope);
+      assert.equal(parseMDBlock(saved, 'daily.md')[0]?.body, card.body);
+    }
+  });
+
   it('shows procedure_keywords in digest order and round-trips them', () => {
     const raw = `---
 id: mem-2026-11-27-procedure-65A87A8A87A0

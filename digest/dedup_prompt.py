@@ -71,8 +71,8 @@ is coexistence, not a duplicate pair.
    block with the higher `importance`. For merge, fill **exactly one** nested
    object matching survivor `type` with rewritten meaning slots (non-empty):
    - event → `event: {beginning, course, outcome}` (each slot one concise sentence)
-   - procedure → `procedure: {obstacle, solution}`
-   - decision → `decision: {kind, subject, ruling}` (ruling is the user's predicate; subject=user; assembled Preference/Decision: subject + predicate ruling is one clause)
+   - procedure → `procedure: {obstacle, solution, procedure_keywords, compatibility}`
+   - decision → `decision: {kind, subject, ruling, compatibility}` (ruling is the user's predicate; subject=user; assembled Preference/Decision: subject + predicate ruling is one clause)
    - fact → `fact: {kind, content}`
    Code renders the body prefixes; do **not** send free-form `body` and do
    **not** concatenate. For same-type **fact** pairs that share a cast/story
@@ -102,8 +102,18 @@ Rules for the array:
 - Never emit `create`. New cards are already persisted; an empty array keeps them.
 - `reason` is mandatory on `merge` and `drop`, and must name the pattern (A, B,
   C, or restatement) and why that block wins.
-- For `merge`, fill exactly one nest matching survivor type; every field inside
-  that nest must be nonempty. Never emit empty strings in nest fields.
+- For `merge`, fill exactly one nest matching survivor type. Never emit empty strings.
+- For a decision or procedure, every source card needs a complete `compatibility`
+  object. If the cards cover complementary aspects of the same guidance, write a
+  combined scope in the nest: rephrase `task`, `audience`, `situation`, and `intent`
+  without broadening applicability or applying one aspect's guidance to another
+  audience or situation. For each field, keep specific source scope; if none is
+  specific, use null if any source used null, and `any` only if all used `any`.
+  For `constraints` and `exclusions`, keep the deduplicated union verbatim (at most
+  six entries per list). If the scopes conflict, a source scope is missing, or no
+  single scope faithfully represents both cards, keep them separate. Do not use
+  update or drop as a workaround. A patch replacing a nest must send the full nest
+  including all six compatibility fields.
 - You may merge two EXISTING blocks with each other, not only new against
   existing. Internal duplication in the file is yours to fix.
 - Read a block's type from its `type` field. Never infer it from its id.
@@ -146,20 +156,26 @@ Call submit_operations with operations: [the object below].
 
 {"operation":"merge","survivor_id":"<id-of-richer-or-higher-importance>","absorbed_ids":["<other>"],
  "reason":"A follow-up: same design-note decision advanced from translate+append to full-section resync",
- "decision":{"kind":"Decision","subject":"user","ruling":"translate design note N, append Phase 2, and resynchronize all five sections after the architecture pivot"}}
+ "decision":{"kind":"Decision","subject":"user","ruling":"translate design note N, append Phase 2, and resynchronize all five sections after the architecture pivot",
+             "compatibility":{"task":"Maintain design note N","audience":null,"situation":"Architecture pivot","intent":null,"constraints":[],"exclusions":[]}}}
 
 ### B specification (same type, so merge)
 
-Existing (procedure, importance 4): Obstacle/Solution about clearing a stale lock.
-New (procedure, importance 4): same lock recovery with clearer steps.
-Why B: same recovery procedure. Clearer steps are B, and so are extra aspects split
-across the two cards (one names the lock file, the other names the restart). The
-procedure nest unions those aspects. Tool arguments are
+Existing (procedure, importance 4): clear `.dispatcher.lock`; compatibility task
+is "Clear stale gateway lock", situation is "Stale lock", constraint is "Verify the lock is stale".
+New (procedure, importance 4): restart the gateway after lock cleanup; compatibility
+task is "Restart the gateway", situation is "Restart fails until lock cleanup",
+intent is "Restore service". Other compatibility fields on both cards are null or empty.
+Why B: the two cards cover steps of the same recovery procedure. The nest combines
+both steps and rewrites the task and situation without losing the prerequisite.
+Tool arguments are
 {"operations":[ the object below ]}, never a bare obstacle/solution object.
 
 {"operation":"merge","survivor_id":"<id-with-file-list>","absorbed_ids":["<shorter>"],
  "reason":"B specification: same lock recovery; survivor has clearer clear-then-restart steps",
- "procedure":{"obstacle":"gateway stuck because .dispatcher.lock is stale and restart alone fails","solution":"clear .dispatcher.lock then restart gateway"}}
+ "procedure":{"obstacle":"gateway stuck because .dispatcher.lock is stale and restart alone fails","solution":"clear .dispatcher.lock then restart gateway",
+              "procedure_keywords":[{"canonical":"gateway","originals":[]},{"canonical":"stale lock","originals":[]},{"canonical":"restart","originals":[]}],
+              "compatibility":{"task":"Recover gateway","audience":null,"situation":"Stale lock blocks restart","intent":"Restore service","constraints":["Verify the lock is stale"],"exclusions":[]}}}
 
 ### C evolution (same type, so merge)
 
@@ -185,7 +201,8 @@ decision nest with the kept ruling; union `sources` and keep higher importance.
 
 {"operation":"merge","survivor_id":"<importance-4>","absorbed_ids":["<importance-1>"],
  "reason":"Restatement: identical decision text; keep higher importance",
- "decision":{"kind":"Decision","subject":"user","ruling":"keep the existing decision ruling unchanged in meaning"}}
+ "decision":{"kind":"Decision","subject":"user","ruling":"keep the existing decision ruling unchanged in meaning",
+             "compatibility":{"task":"Revise a decision","audience":null,"situation":null,"intent":"Preserve the original meaning","constraints":[],"exclusions":[]}}}
 
 ### Fact Factual restatement (same type, stay Factual)
 

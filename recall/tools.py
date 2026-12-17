@@ -6,6 +6,8 @@ duplicate and was rewound. Fail-open to date sort when the subgraph is a clique.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 import time
 import uuid
@@ -156,6 +158,7 @@ def collect_month_scale_rows(
                         "scale": "month",
                         "kind": "dp",
                         "text": text,
+                        **({"compatibility": row.compatibility} if views and getattr(row, "compatibility", None) else {}),
                         "mem_id": mem_id,
                         "evidence": evidence,
                         "month_key": month_key,
@@ -863,8 +866,9 @@ def _daily_dp_from_vectors(
     trace: dict[str, Any] | None = None,
     mean_dir: Sequence[float] | None = None,
     stored_centroids: Mapping[str, Sequence[float]] | None = None,
+    compatibility_check=None,
 ) -> str:
-    """Keep weak daily matches out of prefetch after the monthly gate rejects them.
+    """Keep weak or inapplicable daily matches out of prefetch after the monthly gate rejects them.
 
     A separate raw-cosine floor let a daily card through after the month path
     had already rejected that similarity. A slotted procedure is the max of its
@@ -884,6 +888,7 @@ def _daily_dp_from_vectors(
         _GUIDANCE_EVENT_CAP,
         _GUIDANCE_KIND_FLOOR,
         _GUIDANCE_KIND_SHARE,
+        _GUIDANCE_TIE_EPS,
     )
 
     allowed = {"decision", "procedure"}
@@ -971,11 +976,25 @@ def _daily_dp_from_vectors(
             }
         )
     above = [item for item in scored if item["above"]]
+    if compatibility_check is not None:
+        checked = []
+        for item in sorted(above, key=lambda hit: -hit["rank"])[:16]:
+            rec = item["rec"]
+            admit, scores = compatibility_check(rec.block_id, rec.parsed.get("compatibility"))
+            if admit:
+                item["compatibility"] = scores
+                checked.append(item)
+        above = checked
     if not above:
         return f"## Memory / recall  channel=miss  q={query}\n"
 
     def _order(item: dict[str, Any]) -> tuple:
-        return (-item["rank"], -item["s_card"], item["rec"].block_id)
+        """Use compatibility within existing near-ties until replay supports stronger weights."""
+        scores = item.get("compatibility") or {}
+        rank = float(item["rank"])
+        bucket = math.floor(rank / _GUIDANCE_TIE_EPS + 1e-9)
+        return (-bucket, -sum(max(score, 0.0) for score in scores.values()), -rank,
+                -item["s_card"], item["rec"].block_id)
 
     above.sort(key=_order)
     by_kind: dict[str, list[dict[str, Any]]] = {"decision": [], "procedure": []}
@@ -1001,7 +1020,8 @@ def _daily_dp_from_vectors(
             trace.update(outcome="hit", reason="daily_dp")
             trace["selected"].append({
                 "id": rec.block_id, "channel": "daily_dp", "via": item["via"],
-                "scores": {"sim": item["s"], "card": item["s_card"], "event": item["s_use"]},
+                "scores": {"sim": item["s"], "card": item["s_card"], "event": item["s_use"],
+                           **{f"compatibility_{key}": val for key, val in item.get("compatibility", {}).items()}},
                 "rank": item["rank"], "threshold": _GUIDANCE_COS_GATE_DAILY,
                 "reason": "daily_vector_gate",
             })
@@ -1080,16 +1100,102 @@ def _guidance_recall(
     cache = None
     mean_dir = None
     stored_centroids = None
+    scopes: dict[str, Any] = {}
     trace["contextual"] = contextual
+    compatibility_trace = trace.setdefault("compatibility", [])
+    rejected_monthly = False
+
+    def compatibility_check(card_id, scope, request=None, vector=None):
+        """Require task evidence before ranking, without treating weak similarity as contradiction."""
+        nonlocal rejected_monthly
+        if not isinstance(scope, Mapping):
+            compatibility_trace.append({"id": card_id, "reason": "legacy_scope", "scores": {}, "coverage": 0, "ms": 0.0})
+            return True, {}
+        started_check = time.perf_counter()
+        request = str(request if request is not None else query).casefold()
+        vector = vector if vector is not None else query_vec
+        request = re.sub(r"\s+", " ", request)
+        reason = "eligible"
+        scores: dict[str, float] = {}
+        audience = scope.get("audience")
+        required = list(scope.get("constraints") or ())
+        if isinstance(audience, str) and audience.strip().casefold() not in {"", "any"}:
+            audience = audience.strip().casefold()
+            family = r"(?:parents?|famil(?:y|ies)|guardians?|家[长長]|监护人|監護人)"
+            if re.fullmatch(family, audience):
+                # A role mentioned in the incident is not necessarily the addressee.
+                recipient = rf"(?:\b(?:to|for|email|notify|inform|tell|message|address)\s+(?:the\s+)?{family}\b|\bparent[- ]facing\b|(?:发给|發給|写给|寫給|通知|给|給|让|讓){family})"
+                negated = rf"(?:\b(?:not|never|except|without)\b[^,.;!?]{{0,30}}{family}|(?:不要|不发|不發|不是|不给|不給|并非|並非)[^，。！？]{{0,12}}{family})"
+                if re.search(negated, request):
+                    reason = "required_scope_negated"
+                elif not re.search(recipient, request):
+                    reason = "recipient_unverified"
+            else:
+                recipient = r"(?:\b(?:to|for|email|notify|inform|tell|message|address)\s+(?:the\s+)?|(?:发给|發給|写给|寫給|通知|给|給))" + re.escape(audience)
+                if not re.search(recipient, request):
+                    reason = "recipient_unverified"
+                else:
+                    required.append(audience)
+        for condition in scope.get("exclusions") or ():
+            phrase = re.sub(r"\s+", " ", str(condition).strip().casefold())
+            if phrase and re.search(r"(?<![a-z0-9])" + re.escape(phrase) + r"(?![a-z0-9])", request):
+                reason = "explicit_exclusion"
+                break
+        if reason == "eligible":
+            for condition in required:
+                phrase = re.sub(r"\s+", " ", str(condition).strip().casefold())
+                hits = list(re.finditer(r"(?<![a-z0-9])" + re.escape(phrase) + r"(?![a-z0-9])", request))
+                if not phrase or not hits:
+                    reason = "required_scope_unverified"
+                    break
+                if any(re.search(r"\b(?:not|no|never|except|without)\b[^,.;!?]{0,30}$|(?:不要|不发|不是|不给|并非|除了)[^，。！？]{0,12}$", request[:hit.start()]) for hit in hits):
+                    reason = "required_scope_negated"
+                    break
+        if reason == "eligible" and vector is not None:
+            entry = scopes.get(card_id)
+            scope_hash = hashlib.sha256(json.dumps(dict(scope), sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+            if isinstance(entry, dict) and entry.get("hash") == scope_hash and entry.get("model") == "gte-multilingual-base":
+                for field, cached in (entry.get("vectors") or {}).items():
+                    if field not in {"task", "audience", "situation", "intent"} or not isinstance(cached, dict):
+                        continue
+                    embedding = _numeric_vector(cached.get("vector"))
+                    if embedding and len(embedding) == len(vector) and all(map(math.isfinite, embedding)):
+                        score = _cosine(vector, embedding, mean_dir=mean_dir)
+                        if math.isfinite(score):
+                            scores[field] = round(float(score), 6)
+        if reason == "eligible":
+            task, intent = scores.get("task"), scores.get("intent")
+            if task is not None and intent is not None:
+                # Development pairs favor evidence from both fields over a max score
+                # that lets a topical mention (e.g. dinner) stand in for intent.
+                if not ((task >= 0.13 and intent >= 0.19) or intent >= 0.23):
+                    reason = "task_intent_unverified"
+            elif task is not None and task < 0.40:
+                task_text = str(scope.get("task") or "").strip().casefold()
+                if not task_text or task_text not in request:
+                    reason = "task_unverified"
+            elif intent is not None and intent < 0.23:
+                reason = "intent_unverified"
+            elif task is None and intent is None:
+                reason = "scope_vector_unavailable"
+        eligible = reason in {"eligible", "scope_vector_unavailable"}
+        if not eligible and card_id.startswith("month:"):
+            rejected_monthly = True
+        compatibility_trace.append({"id": card_id, "reason": reason, "scores": scores, "coverage": len(scores),
+                                    "ms": round((time.perf_counter() - started_check) * 1000, 3)})
+        return eligible, scores
     if embed_enabled(staging) and query:
         started = time.perf_counter()
         try:
-            from recall.embed_cache import _load_meta, load_cache, mean_direction
+            from recall.embed_cache import _load_meta, _numeric_vector, load_cache, mean_direction
 
             cache = load_cache() or {}
-            mean_dir = mean_direction(cache)
-            raw_centroids = _load_meta().get("centroids")
+            meta = _load_meta()
+            mean_dir = mean_direction(cache, meta)
+            raw_centroids = meta.get("centroids")
             stored_centroids = raw_centroids if isinstance(raw_centroids, dict) else None
+            if isinstance(meta.get("compatibility"), dict):
+                scopes = meta["compatibility"]
         except Exception:
             cache = {}
             mean_dir = None
@@ -1115,17 +1221,23 @@ def _guidance_recall(
         cache=cache,
         history=history,
         mean_dir=mean_dir,
+        mean_resolved=cache is not None,
         stored_centroids=stored_centroids,
+        compatibility_check=compatibility_check,
     )
     stages["monthly"] = round((time.perf_counter() - started) * 1000, 3)
     if hits:
         trace.update(outcome="hit", reason="monthly_guidance", selected=[{
             "id": str(h["row"].id), "channel": "monthly_guidance", "via": h["via"],
             "reason": "contextual_followup" if contextual or h.get("turns") else "monthly_gate",
-            "scores": {key: h.get(key) for key in ("sim", "s_trig", "s_view", "s_use")},
+            "scores": {**{key: h.get(key) for key in ("sim", "s_trig", "s_view", "s_use")},
+                       **{f"compatibility_{key}": value for key, value in h.get("compatibility", {}).items()}},
             "rank": h["rank"], "threshold": _GUIDANCE_COS_GATE,
         } for h in hits])
         return format_guidance_hits(hits)
+    if rejected_monthly:
+        trace["reason"] = "monthly_compatibility_rejected"
+        return f"## Memory / recall  channel=miss  q={query}\n"
     started = time.perf_counter()
     if query_vec is not None:
         result = _daily_dp_from_vectors(
@@ -1137,6 +1249,7 @@ def _guidance_recall(
             mean_dir=mean_dir,
             stored_centroids=stored_centroids,
             trace=trace,
+            compatibility_check=compatibility_check,
         )
         stages["daily"] = round((time.perf_counter() - started) * 1000, 3)
         return result
@@ -1188,8 +1301,11 @@ def _guidance_recall(
         return f"## Memory / recall  channel=miss  q={query}\n"
 
     ranked: list[tuple[BlockRecord, float, bool]] = []
-    for index, (rec, relevance) in enumerate(scored):
+    for rec, relevance in scored:
         parsed = rec.parsed
+        eligible, _ = compatibility_check(rec.block_id, parsed.get("compatibility"))
+        if not eligible:
+            continue
         live = strength_value(
             recall_n=float(parsed.get("recall_n") or 0.0),
             first_seen=parsed.get("first_seen") or parsed.get("valid_from"),
@@ -1198,6 +1314,10 @@ def _guidance_recall(
         )
         rank = 0.8 * relevance + 0.2 * (live / 10.0)
         ranked.append((rec, rank, False))
+    if not ranked:
+        stages["daily"] = round((time.perf_counter() - started) * 1000, 3)
+        trace["reason"] = "compatibility_rejected"
+        return f"## Memory / recall  channel=miss  q={query}\n"
     ranked.sort(key=lambda item: (-item[1], item[0].block_id))
     by_kind: dict[str, list[tuple[BlockRecord, float, bool]]] = {
         "decision": [],

@@ -560,6 +560,7 @@ def test_accept_flattens_nested_type_object():
 
 
 def test_accept_defaults_kind_and_importance():
+    """Keep normalization working on guidance that already satisfies the scope contract."""
     tools = _load("digest_tools")
     bag, errors, notes = tools.accept_phase1_args(
         {
@@ -570,6 +571,8 @@ def test_accept_defaults_kind_and_importance():
                     "kind": "Nope",
                     "subject": "user",
                     "ruling": "user wants tea",
+                    "compatibility": {"task": None, "audience": None, "situation": None,
+                                      "intent": None, "constraints": [], "exclusions": []},
                     "confidence": "high",
                     "importance": "high",
                 },
@@ -669,6 +672,7 @@ def test_accept_narration_with_zero_involves_still_teaches():
 
 
 def test_accept_strips_duplicate_decision_subject_from_ruling():
+    """Prevent the repeated subject from resurfacing in a valid scoped decision."""
     tools = _load("digest_tools")
     bag, errors, notes = tools.accept_phase1_args(
         {
@@ -678,6 +682,8 @@ def test_accept_strips_duplicate_decision_subject_from_ruling():
                     "kind": "Decision",
                     "subject": "user",
                     "ruling": "user must not auto-drop events",
+                    "compatibility": {"task": "Consolidate memory", "audience": None, "situation": None,
+                                      "intent": None, "constraints": [], "exclusions": []},
                     "confidence": "high",
                     "importance": 3,
                 }

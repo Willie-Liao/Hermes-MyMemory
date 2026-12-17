@@ -36,7 +36,7 @@ def _run_install(home: Path, hermes: Path, extra: list[str]) -> subprocess.Compl
     )
 
 
-def test_install_sh_bash_n():
+def test_install_sh_bash_n() -> None:
     subprocess.run(["bash", "-n", str(INSTALL_SH)], check=True)
 
 
@@ -52,6 +52,8 @@ def test_install_drops_cursor_tree_and_dated_test_files(tmp_path: Path):
     dated = plugin / "weekly" / "test_w38_sunday_evening_patch.py"
     dated_pyc = plugin / "weekly" / "__pycache__" / "test_w38_sunday_evening_patch.cpython-313.pyc"
     calendar_test = plugin / "digest" / "test_2026-07-11_once.py"
+    underscore_test = plugin / "digest" / "test_phase2_2026_08_15_once.py"
+    underscore_pyc = underscore_test.with_suffix(".pyc")
     stray_probe = plugin / "digest" / "probe_recall_mimo.py"
     retired_module = plugin / "digest" / "span_weekly.py"
     release_note = plugin / "RELEASE_NOTES_1.2.6.md"
@@ -70,6 +72,8 @@ def test_install_drops_cursor_tree_and_dated_test_files(tmp_path: Path):
     (test_home / "staging.md").write_text("stale test home\n", encoding="utf-8")
     calendar_test.parent.mkdir(parents=True)
     calendar_test.write_text("raise SystemExit('stale calendar harness')\n", encoding="utf-8")
+    underscore_test.write_text("raise SystemExit('stale underscore-date harness')\n", encoding="utf-8")
+    underscore_pyc.write_bytes(b"stale")
     stray_probe.write_text("raise SystemExit('stale probe')\n", encoding="utf-8")
     retired_module.write_text("raise SystemExit('retired module')\n", encoding="utf-8")
     release_note.write_text("# old note\n", encoding="utf-8")
@@ -87,6 +91,8 @@ def test_install_drops_cursor_tree_and_dated_test_files(tmp_path: Path):
     assert not pytest_cache.exists()
     assert not test_home.exists()
     assert not calendar_test.exists()
+    assert not underscore_test.exists()
+    assert not underscore_pyc.exists()
     assert not stray_probe.exists()
     assert not retired_module.exists()
     assert not release_note.exists()
@@ -198,7 +204,7 @@ def test_custom_worker_env_upserts_key_only(tmp_path: Path):
 
 
 def test_minimax_worker_without_base_url_uses_public_default(tmp_path: Path):
-    """    A non-TTY MiniMax pin with no base URL must still finish.
+    """A non-TTY MiniMax pin without a base URL must use the public default.
 
     The documented cloud command sets provider and model only. A fresh Hermes
     chat provider is not minimax-cn, and aborting there blocks install.sh.

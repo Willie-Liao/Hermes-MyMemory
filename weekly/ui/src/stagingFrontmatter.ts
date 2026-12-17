@@ -11,6 +11,7 @@ export const STAGING_FRONTMATTER_KEY_ORDER = [
   'entity',
   'entity_aliases',
   'procedure_keywords',
+  'compatibility',
   'predicate',
   'participants',
   'involves',
@@ -99,6 +100,7 @@ export function formatStagingFrontmatter(block: MemoryBlock): string {
     const rendered = formatProcedureKeywords(block.procedure_keywords);
     if (rendered.includes('\n')) lines.push(rendered);
   }
+  if (block.compatibility) lines.push(`compatibility: ${JSON.stringify(block.compatibility)}`);
   if (block.predicate) lines.push(`predicate: ${yamlQuoteIfNeeded(block.predicate)}`);
   if (block.participants && block.participants.length > 0) {
     lines.push(formatParticipants(block.participants));

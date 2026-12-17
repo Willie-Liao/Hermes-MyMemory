@@ -113,6 +113,10 @@ REDUCE_PREFIX = (
     "Cite only ids from the card lines. Write trigger and context as the general situation shared by the cited card lines; use the situation column when present. Do not copy dates, file names, or the Beginning/Course/Outcome/Obstacle labels. "
     "summary must be an array of one-line stories (text + weeks); never glue two seeds into one string. "
     "Do not invent obstacles or exceptions. "
+    "For each decision and procedure, write compatibility from cited card conditions when supported. "
+    "Keep distinct scopes in separate rows. Generalize only what the evidence supports. "
+    "Use null for an uncertain dimension; never turn missing evidence into 'any'. "
+    "Preserve cited restrictions and exclusions; omit compatibility if the sources do not establish scope. "
     "Inside the tool arguments, user_image.goal_alignment, user_image.decision_preference, "
     "and user_image.behavior_pattern must each be an object with non-empty text and card ids. "
     "A sentence in thinking does not count. "
@@ -190,6 +194,8 @@ def _card_dump_line(row: dict[str, Any]) -> str:
     situation = " ".join(str(row.get("situation") or "").split())
     if situation:
         line += f" | situation: {situation[:160]}"
+    if isinstance(row.get("compatibility"), dict):
+        line += f" | compatibility: {json.dumps(row['compatibility'], ensure_ascii=False)}"
     return line
 
 
@@ -383,6 +389,7 @@ def _group_to_decision(
         first_seen=str(group.get("first_seen") or ""),
         last_seen=str(group.get("last_seen") or ""),
         strength=float(group.get("strength") or 0.0),
+        compatibility=group.get("compatibility"),
     )
 
 
@@ -430,6 +437,7 @@ def _group_to_procedure(
         first_seen=str(group.get("first_seen") or ""),
         last_seen=str(group.get("last_seen") or ""),
         strength=float(group.get("strength") or 0.0),
+        compatibility=group.get("compatibility"),
     )
 
 
@@ -445,7 +453,7 @@ def payload_from_synthesis(
     generated_at: str,
     comparison_exempt: bool = False,
 ) -> MonthlyPayload:
-    """Bind synthesis args onto mechanical facts so a blank or cross-type key row cannot land in the month file.
+    """Keep monthly guidance tied to cited evidence without losing legacy exceptions to the new scope fields.
 
     Bilingual aliases stay on the entity roster. Key order is the model's order.
     With no supersedes pair, from and to are dropped and an empty cognition list
@@ -543,10 +551,18 @@ def payload_from_synthesis(
             continue
         cited = [facts.blocks_by_id[i] for i in evidence if i in facts.blocks_by_id]
         dates = [b.valid_from for b in cited if b.valid_from]
+        compatibility = row.get("compatibility")
+        compatibility = compatibility if isinstance(compatibility, dict) else None
+        exclusions = (compatibility or {}).get("exclusions")
+        exclusions = [item.strip() for item in exclusions if isinstance(item, str) and item.strip()] if isinstance(exclusions, list) else []
+        legacy = str(row.get("exceptions") or "").strip()
+        if exclusions and legacy.casefold() in {"none", "n/a", "无", "沒有", "没有"}:
+            legacy = ""
         group = {
             "kind": str(row.get("kind") or (_lead_kind(cited[0].clause) if cited else "decision")),
             "context": str(row.get("context") or ""),
-            "exceptions": str(row.get("exceptions") or ""),
+            "compatibility": compatibility,
+            "exceptions": "; ".join(dict.fromkeys(item for item in [legacy, *exclusions] if item)),
             "date": dates[0] if dates else "",
             "valid_to": str(row.get("valid_to") or (cited[-1].valid_to if cited else "")),
             "entity_keys": tuple(
@@ -589,6 +605,7 @@ def payload_from_synthesis(
         )
         group = {
             "trigger": str(row.get("trigger") or ""),
+            "compatibility": row.get("compatibility") if isinstance(row.get("compatibility"), dict) else None,
             "obstacles": tuple(row.get("obstacles") or ()),
             "entity_keys": tuple(
                 dict.fromkeys(b.entity_key for b in cited if b.entity_key)

@@ -391,8 +391,12 @@ def rank_monthly_guidance(
     now: float | None = None,
     mean_dir: Sequence[float] | None = None,
     stored_centroids: Mapping[str, Sequence[float]] | None = None,
+    compatibility_check=None,
+    mean_resolved: bool = False,
 ) -> list[dict[str, Any]]:
-    """Rank active monthly D/P so prefetch can refuse weak cards without changing offline probes.
+    """Keep weak or inapplicable monthly guidance out of prefetch without changing offline probes.
+
+    Prefetch can supply a resolved empty mean so a cold cache is not read again.
 
     Decisions that merely pass the gate must not fill the block and hide a procedure
     for this message. Each kind keeps up to half the slots, and a kind with fewer
@@ -513,7 +517,7 @@ def rank_monthly_guidance(
                 resolved_cache = {}
     else:
         resolved_cache = cache
-    if mean_dir is None:
+    if mean_dir is None and not mean_resolved:
         try:
             from recall.embed_cache import mean_direction
 
@@ -521,7 +525,7 @@ def rank_monthly_guidance(
         except Exception:
             resolved_mean = None
     else:
-        resolved_mean = list(mean_dir)
+        resolved_mean = list(mean_dir) if mean_dir is not None else None
     vectors: list[list[float] | None] = []
     view_vectors: list[list[float] | None] = []
     need_query = False
@@ -831,7 +835,17 @@ def rank_monthly_guidance(
             best = scored[0][0]
             second = scored[1][0] if len(scored) > 1 else 0.0
             if best >= _PILE_FLOOR and best - second >= _PILE_MARGIN:
-                return [_as_hit(scored[0], turns=len(pile), piled="\n".join(pile))]
+                piled = "\n".join(pile)
+                hit = _as_hit(scored[0], turns=len(pile), piled=piled)
+                if compatibility_check is not None:
+                    row = hit["row"]
+                    eligible, scores = compatibility_check(
+                        f"month:{hit['month']}:{row.id}", getattr(row, "compatibility", None), piled, encoded[0]
+                    )
+                    if not eligible:
+                        return []
+                    hit["compatibility"] = scores
+                return [hit]
             h_now = _entropy([item[0] for item in scored])
             if h_prev - h_now <= _PILE_EPS_BITS:
                 break
@@ -840,9 +854,12 @@ def rank_monthly_guidance(
         return []
 
     def _tie(hit: dict[str, Any]) -> tuple:
+        """Use compatibility only within the existing rank bucket before replay calibration."""
         bucket = -math.floor((hit["rank"] / _GUIDANCE_TIE_EPS) + 1e-9)
+        compatibility = sum(max(score, 0.0) for score in (hit.get("compatibility") or {}).values())
         return (
             bucket,
+            -compatibility,
             -hit["s_trig"],
             -hit["overlap"],
             -len(getattr(hit["row"], "evidence", ()) or ()),
@@ -857,12 +874,27 @@ def rank_monthly_guidance(
         The shared 0.01 rank bucket ties 0.853 with 0.850, then raw cosine
         undoes the second hit. Decisions stay on that bucket.
         """
-        return (-float(hit["rank"]),) + _tie(hit)[1:]
+        bucket, compatibility, *rest = _tie(hit)
+        return (bucket, compatibility, -float(hit["rank"]), *rest)
 
     prefs = sorted((h for h in passed if h["kind"] == "decision"), key=_tie)
     procs = sorted((h for h in passed if h["kind"] == "procedure"), key=_procedure_order)
     below["decision"].sort(key=_tie)
     below["procedure"].sort(key=_procedure_order)
+    if compatibility_check is not None:
+        for candidates, order in ((prefs, _tie), (procs, _procedure_order)):
+            admitted = []
+            for hit in candidates[:8]:
+                row = hit["row"]
+                eligible, scores = compatibility_check(
+                    f"month:{hit['month']}:{row.id}", getattr(row, "compatibility", None), q, resolved_query
+                )
+                if eligible:
+                    hit["compatibility"] = scores
+                    admitted.append(hit)
+            candidates[:] = sorted(admitted, key=order)
+        # An automatic check cannot be bypassed by below-threshold quota fillers.
+        allow_topup = False
     limit_n = max(1, int(limit))
     share = max(_GUIDANCE_KIND_FLOOR, min(_GUIDANCE_KIND_SHARE, limit_n // 2))
     chosen = {

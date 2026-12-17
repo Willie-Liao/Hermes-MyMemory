@@ -167,8 +167,10 @@ def _scale_id(
 
 
 def _parse_args(argv: list[str]) -> argparse.Namespace:
+    """Keep the held-out evaluation opt-in so existing calibration runs stay comparable."""
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--plugin", default="")
+    parser.add_argument("--split", choices=("calibration", "heldout"), default="calibration")
     parser.add_argument("--mode", default="gate")
     parser.add_argument("--overlay", action="store_true")
     parser.add_argument("--apply", action="store_true")
@@ -2136,8 +2138,45 @@ def _mode_strength() -> None:
 
 
 def main(argv: list[str] | None = None) -> None:
+    """Keep legacy aggregate probes separate from the labelled precision/coverage check."""
     args = _parse_args(list(sys.argv[1:] if argv is None else argv))
     _install_plugin(args.plugin)
+    if args.mode == "compatibility":
+        from scripts.eval_recall_sufficiency import _GUIDANCE_PAIRS
+        from recall.tools import recall_memory
+
+        staging = _home() / "memories" / "staging"
+        labels = _GUIDANCE_PAIRS[args.split]
+        counts = dict(required=0, shortlist=0, selected_required=0, selected=0,
+                      empty_cases=0, empty_results=0, forbidden=0)
+        for family, domain, card_id, pairs in labels:
+            for index, pair in enumerate(pairs, 1):
+                for positive, query in zip((True, False), pair):
+                    trace: dict[str, Any] = {}
+                    started = time.perf_counter()
+                    recall_memory(query, staging=staging, mode="guidance", _trace=trace)
+                    selected = [hit["id"] for hit in trace.get("selected", ())]
+                    checked = [hit["id"].rsplit(":", 1)[-1] for hit in trace.get("compatibility", ())]
+                    counts["selected"] += len(selected)
+                    if positive:
+                        counts["required"] += 1
+                        counts["shortlist"] += card_id in checked or card_id in selected
+                        counts["selected_required"] += card_id in selected
+                    else:
+                        counts["empty_cases"] += 1
+                        counts["empty_results"] += not selected
+                        counts["forbidden"] += card_id in selected
+                    # Build output from fixed keys and IDs, never query text or rendered context.
+                    print(json.dumps(dict(split=args.split, family=family, domain=domain,
+                                          pair=index, positive=positive, expected_id=card_id,
+                                          required=[card_id] if positive else [], acceptable=[],
+                                          forbidden=[] if positive else [card_id], valid_empty=not positive,
+                                          selected=selected, scores=[hit.get("scores", {}) for hit in trace.get("selected", ())],
+                                          checks=trace.get("compatibility", ()), stages=trace.get("stages_ms", {}),
+                                          ms=round((time.perf_counter() - started) * 1000, 3))), flush=True)
+        counts["precision"] = counts["selected_required"] / counts["selected"] if counts["selected"] else None
+        print(json.dumps(dict(split=args.split, summary=counts)), flush=True)
+        return
     if args.mode == "cache":
         _mode_cache()
         return

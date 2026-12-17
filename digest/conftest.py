@@ -22,7 +22,7 @@ def fail_closed_tool_capture(*_a, **_k):
 
 
 def sample_phase1_tool_args() -> dict:
-    """Minimal valid submit_digest_blocks payload (flat oneOf event + details)."""
+    """Keep pipeline fixtures representative of newly generated Phase 1 guidance."""
     return {
         "blocks": [
             {
@@ -55,6 +55,8 @@ def sample_phase1_tool_args() -> dict:
                 "type": "procedure",
                 "obstacle": "source notes were scattered",
                 "solution": "use an abstract source-triage checklist",
+                "compatibility": {"task": "Review sources", "audience": None, "situation": None,
+                                  "intent": None, "constraints": [], "exclusions": []},
                 "procedure_keywords": [
                     {"canonical": "source", "originals": ["笔记"]},
                     {"canonical": "note", "originals": []},
@@ -69,6 +71,8 @@ def sample_phase1_tool_args() -> dict:
                 "kind": "Decision",
                 "subject": "user",
                 "ruling": "prefers concise review summaries",
+                "compatibility": {"task": "Summarize a review", "audience": None, "situation": None,
+                                  "intent": None, "constraints": [], "exclusions": []},
                 "confidence": "explicit",
                 "importance": 3,
                 "related": ["tmp-e1"],

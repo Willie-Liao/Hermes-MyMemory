@@ -791,13 +791,24 @@ def test_guidance_mode_monthly_preference_before_procedure(staging, monkeypatch)
             )
             cache[bid] = {"embedding": [1.0, 0.0]}
 
+    encodes = []
+    reads = []
+
     def _stub_encode(texts):
+        """Catch per-card encoding without depending on network or the local model."""
+        encodes.append(texts)
         q = texts[0] if texts else ""
         if "review summaries" in q:
             return [[1.0, 0.0]]
         return [[0.0, 1.0]]
 
+    def _stub_meta():
+        """Keep the test deterministic across workstation cache snapshots."""
+        reads.append(1)
+        return {}
+
     monkeypatch.setattr("recall.embed_cache.load_cache", lambda: cache)
+    monkeypatch.setattr("recall.embed_cache._load_meta", _stub_meta)
     monkeypatch.setattr("recall.embed._encode_texts", _stub_encode)
     text = recall_memory(
         "writing weekly review summaries",
@@ -810,8 +821,27 @@ def test_guidance_mode_monthly_preference_before_procedure(staging, monkeypatch)
     proc_at = text.index("mem-2026-08-05-procedure-SUMM")
     assert pref_at < proc_at
     assert "channel=fts5" not in text
+    assert reads == [1]
+    assert encodes == [["writing weekly review summaries"]]
     miss = recall_memory("unrelated weather chat", staging=staging, mode="guidance")
     assert "channel=miss" in miss
+
+    def rejected_shortlist(_query, *, compatibility_check, **_kwargs):
+        """Model a rejected monthly shortlist, distinct from a genuine search miss."""
+        allowed, _ = compatibility_check("month:2026-08:test", {"exclusions": ["review summaries"]})
+        assert not allowed
+        return []
+
+    def no_daily(*args, **kwargs):
+        """Fail if daily fallback can undo the monthly scope veto."""
+        pytest.fail("daily fallback after monthly rejection")
+
+    monkeypatch.setattr("monthly_actions.rank_monthly_guidance", rejected_shortlist)
+    monkeypatch.setattr("recall.tools._daily_dp_from_vectors", no_daily)
+    trace = {}
+    recall_memory("writing weekly review summaries", staging=staging, mode="guidance", _trace=trace)
+    assert trace["reason"] == "monthly_compatibility_rejected"
+    assert trace["selected"] == []
 
 
 def test_guidance_mode_daily_dp_fallback_skips_events(staging):
@@ -1067,6 +1097,7 @@ def test_parse_blocks_matches_legacy_split_when_file_has_no_opening_fence(tmp_pa
 
 
 def test_embed_cache_reembeds_on_hash_change(tmp_path, monkeypatch):
+    """Keep applicability refreshes out of factual embeddings and the shared mean axis."""
     from recall import embed_cache
 
     calls: list[list[str]] = []
@@ -1086,6 +1117,31 @@ def test_embed_cache_reembeds_on_hash_change(tmp_path, monkeypatch):
     changed = embed_cache.incremental_update(encode_fn=encode_fn)
     assert changed["embedded"] == 1
     assert len(calls) == 2
+
+    daily = tmp_path / "staging" / "daily" / "2026-08-16.md"
+    original = daily.read_text(encoding="utf-8")
+    scoped = "compatibility: {task: 'Draft an announcement', audience: any, intent: null, constraints: [private], exclusions: [public]}\n"
+    daily.write_text(original.replace("---\n", scoped + "---\n", 1), encoding="utf-8")
+    embed_cache.incremental_update(encode_fn=encode_fn)
+    assert len(calls) == 2  # Applicability on a fact must never become a guidance view.
+
+    decision = original.replace("type: fact", "type: decision")
+    daily.write_text(decision.replace("---\n", scoped + "---\n", 1), encoding="utf-8")
+    embed_cache.incremental_update(encode_fn=encode_fn)
+    assert ["Draft an announcement"] in calls
+    assert set(embed_cache._load_meta()["compatibility"][_CACHE_BLOCK_ID]["vectors"]) == {"task"}
+    corpus = embed_cache.load_cache()
+    direction = embed_cache.mean_direction(corpus)
+    daily.write_text(decision.replace("---\n", scoped.replace("Draft an announcement", "起草通知") + "---\n", 1), encoding="utf-8")
+    assert embed_cache.incremental_update(encode_fn=encode_fn)["embedded"] == 0
+    assert calls[-1] == ["起草通知"]
+    daily.write_text(decision, encoding="utf-8")
+    before_remove = len(calls)
+    assert embed_cache.incremental_update(encode_fn=encode_fn)["embedded"] == 0
+    assert len(calls) == before_remove
+    assert "compatibility" not in embed_cache._load_meta()
+    assert embed_cache.load_cache() == corpus
+    assert embed_cache.mean_direction(corpus) == direction
 
 
 def test_embed_cache_skips_before_one_am_shanghai(tmp_path, monkeypatch):
@@ -1248,6 +1304,7 @@ def test_embed_cache_writes_mean_direction_and_keeps_it_on_noop_tick(tmp_path, m
 
 
 def test_mean_direction_recomputes_when_meta_width_mismatches(tmp_path, monkeypatch):
+    """A supplied snapshot must avoid disk without disabling stale-width recovery."""
     from recall import embed_cache
 
     _embed_cache_staging(tmp_path, monkeypatch)
@@ -1258,6 +1315,10 @@ def test_mean_direction_recomputes_when_meta_width_mismatches(tmp_path, monkeypa
     embed_cache.save_cache(cache, {"mean_dir": [1.0], "dim": 1})
     assert embed_cache.mean_direction(cache) == [0.7071067811865475, 0.7071067811865475]
     assert embed_cache.mean_direction({}) is None
+    assert embed_cache.mean_direction(cache, {"mean_dir": [1.0, 0.0]}) == [1.0, 0.0]
+    assert embed_cache.mean_direction(cache, {"mean_dir": [float("nan"), 0.0]}) == [
+        0.7071067811865475, 0.7071067811865475,
+    ]
 
 
 def test_embed_cache_once_per_civil_day(tmp_path, monkeypatch):
@@ -1598,6 +1659,9 @@ def test_daily_guidance_asks_again_when_rerank_returns_one_card(tmp_path, monkey
 
 
 def test_daily_guidance_rank_uses_live_strength(tmp_path, monkeypatch):
+    """Use cached compatibility to break near-ties without re-encoding or trusting stale scope."""
+    import hashlib
+    import json
     import sys
 
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "monthly"))
@@ -1610,6 +1674,28 @@ def test_daily_guidance_rank_uses_live_strength(tmp_path, monkeypatch):
         [{"id": fresh, "bm25": -1.0}, {"id": stale, "bm25": -1.0}],
     )
     text = recall_memory("same score", staging=tmp_path, mode="guidance")
+    assert text.index(fresh) < text.index(stale)
+
+    scope = {"task": "起草通知"}
+    for mid in (fresh, stale):
+        (tmp_path / "daily" / f"{mid}.md").write_text(
+            _block(mem_id=mid, type_="decision", entity="Guide", body="Prefer short copy.",
+                   extra="compatibility: {task: 起草通知}\n"), encoding="utf-8",
+        )
+    scope_hash = hashlib.sha256(json.dumps(scope, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+    entry = {"hash": scope_hash, "model": "gte-multilingual-base", "vectors": {"task": {"vector": [1.0, 0.0]}}}
+    encoded = []
+    monkeypatch.setattr("recall.tools.embed_enabled", lambda *_a, **_k: True)
+    monkeypatch.setattr("recall.embed._encode_texts", lambda texts: encoded.extend(texts) or [[1.0, 0.0]])
+    monkeypatch.setattr("recall.embed_cache.mean_direction", lambda *_a: None)
+    monkeypatch.setattr("recall.embed_cache.load_cache", lambda: {mid: {"embedding": [1.0, 0.0]} for mid in (fresh, stale)})
+    monkeypatch.setattr("recall.embed_cache._load_meta", lambda: {"compatibility": {stale: entry}})
+    query = "write an announcement"
+    text = recall_memory(query, staging=tmp_path, mode="guidance", k=1)
+    assert text.index(stale) < text.index(fresh)
+    assert encoded == [query]
+    entry["hash"] = "obsolete"
+    text = recall_memory(query, staging=tmp_path, mode="guidance", k=1)
     assert text.index(fresh) < text.index(stale)
 
 
@@ -1661,7 +1747,7 @@ def test_daily_guidance_event_lifts_a_card_the_text_misses(tmp_path, monkeypatch
     monkeypatch.setattr("recall.tools.embed_enabled", lambda *_a, **_k: True)
     monkeypatch.setattr("recall.embed._encode_texts", _encode)
     monkeypatch.setattr("recall.embed_cache.load_cache", lambda: cache)
-    monkeypatch.setattr("recall.embed_cache.mean_direction", lambda cache=None: None)
+    monkeypatch.setattr("recall.embed_cache.mean_direction", lambda *_args: None)
     monkeypatch.setattr("recall.tools.search_lexical", _boom)
     monkeypatch.setattr("recall.tools.rerank_embed", _boom)
     query = "zzzz event situation"
@@ -1701,7 +1787,7 @@ def test_daily_guidance_solution_view_rescues_a_slotted_procedure(tmp_path, monk
     _slotted_procedure(tmp_path, slotted)
     monkeypatch.setattr("recall.tools.embed_enabled", lambda *_a, **_k: True)
     monkeypatch.setattr("recall.embed._encode_texts", lambda texts: [[1.0, 0.0]])
-    monkeypatch.setattr("recall.embed_cache.mean_direction", lambda cache=None: None)
+    monkeypatch.setattr("recall.embed_cache.mean_direction", lambda *_args: None)
     monkeypatch.setattr(
         "recall.embed_cache.load_cache",
         lambda: {
@@ -1726,7 +1812,7 @@ def test_daily_guidance_ignores_full_card_when_slots_miss(tmp_path, monkeypatch)
     _slotted_procedure(tmp_path, bad)
     monkeypatch.setattr("recall.tools.embed_enabled", lambda *_a, **_k: True)
     monkeypatch.setattr("recall.embed._encode_texts", lambda texts: [[1.0, 0.0]])
-    monkeypatch.setattr("recall.embed_cache.mean_direction", lambda cache=None: None)
+    monkeypatch.setattr("recall.embed_cache.mean_direction", lambda *_args: None)
     monkeypatch.setattr(
         "recall.embed_cache.load_cache",
         lambda: {
@@ -1761,7 +1847,7 @@ def test_daily_guidance_shared_event_orders_by_card_score(tmp_path, monkeypatch)
     )
     monkeypatch.setattr("recall.tools.embed_enabled", lambda *_a, **_k: True)
     monkeypatch.setattr("recall.embed._encode_texts", lambda texts: [[1.0, 0.0]])
-    monkeypatch.setattr("recall.embed_cache.mean_direction", lambda cache=None: None)
+    monkeypatch.setattr("recall.embed_cache.mean_direction", lambda *_args: None)
     monkeypatch.setattr(
         "recall.embed_cache.load_cache",
         lambda: {
@@ -1799,7 +1885,7 @@ def test_daily_guidance_keeps_card_when_only_the_event_clears_the_floor(tmp_path
     )
     monkeypatch.setattr("recall.tools.embed_enabled", lambda *_a, **_k: True)
     monkeypatch.setattr("recall.embed._encode_texts", lambda texts: [[1.0, 0.0]])
-    monkeypatch.setattr("recall.embed_cache.mean_direction", lambda cache=None: None)
+    monkeypatch.setattr("recall.embed_cache.mean_direction", lambda *_args: None)
     monkeypatch.setattr(
         "recall.embed_cache.load_cache",
         lambda: {
@@ -1815,6 +1901,7 @@ def test_daily_guidance_keeps_card_when_only_the_event_clears_the_floor(tmp_path
 
 
 def test_daily_guidance_without_a_vector_stays_on_keywords(tmp_path, monkeypatch):
+    """A cold cache keeps legacy recall working but cannot bypass known restrictions."""
     mid = "mem-2026-08-06-decision-000000000031"
     _dp_card(tmp_path, mid, "decision")
     seen: list[str] = []
@@ -1834,6 +1921,17 @@ def test_daily_guidance_without_a_vector_stays_on_keywords(tmp_path, monkeypatch
     text = recall_memory("balance the kinds", staging=tmp_path, mode="guidance")
     assert mid in text
     assert seen == ["lexical"]
+
+    path = tmp_path / "daily" / f"{mid}.md"
+    path.write_text(
+        _block(mem_id=mid, type_="decision", entity="Guide", body="Prefer short copy.",
+               extra="compatibility: {audience: Grade 6 teachers, constraints: [], exclusions: [external recipients]}\n"),
+        encoding="utf-8",
+    )
+    assert "channel=miss" in recall_memory("Draft this for parents", staging=tmp_path, mode="guidance")
+    assert "channel=miss" in recall_memory("Not for Grade 6 teachers", staging=tmp_path, mode="guidance")
+    assert "channel=miss" in recall_memory("Draft for Grade 6 teachers and external recipients", staging=tmp_path, mode="guidance")
+    assert mid in recall_memory("Draft for Grade 6 teachers", staging=tmp_path, mode="guidance")
 
 
 def test_daily_guidance_full_miss(tmp_path, monkeypatch):

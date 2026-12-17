@@ -417,6 +417,7 @@ _FRONTMATTER_KEY_ORDER = (
     "entity",
     "entity_aliases",
     "procedure_keywords",
+    "compatibility",
     "predicate",
     "participants",
     "involves",
@@ -1284,7 +1285,7 @@ def _format_entity_collection_lines(key: str, items: Any) -> list[str]:
 
 
 def _render_digest_block(parsed: dict[str, Any], body: str) -> str:
-    """Keep entity_aliases in list form, and quote scalars that contain a colon.
+    """Preserve structured card scope and aliases across daily Markdown rewrites.
 
     A rewrite that writes ``entity: MEDIA: platform feature`` is illegal YAML.
     ``_yaml_scalar`` is what stops that line from killing the next digest pass.
@@ -1297,6 +1298,8 @@ def _render_digest_block(parsed: dict[str, Any], body: str) -> str:
         seen.add(key)
         if key == "procedure_keywords":
             lines.extend(digest_tools.format_procedure_keywords_lines(parsed[key]))
+        elif key == "compatibility":
+            lines.append(f"{key}: {json.dumps(parsed[key], ensure_ascii=False)}")
         elif key in LIST_FRONTMATTER_KEYS:
             lines.append(f"{key}: {_format_sources(parsed[key])}")
         elif key in {"participants", "involves"}:
@@ -1308,6 +1311,8 @@ def _render_digest_block(parsed: dict[str, Any], body: str) -> str:
             continue
         if key == "procedure_keywords":
             lines.extend(digest_tools.format_procedure_keywords_lines(value))
+        elif key == "compatibility":
+            lines.append(f"{key}: {json.dumps(parsed[key], ensure_ascii=False)}")
         elif key in LIST_FRONTMATTER_KEYS:
             lines.append(f"{key}: {_format_sources(value)}")
         elif key in {"participants", "involves"}:
@@ -1888,6 +1893,7 @@ def _tool_args_from_parsed_block(
         "related",
         "supersedes",
         "procedure_keywords",
+        "compatibility",
         "entity_aliases",
         "id",
         "status",
@@ -1930,8 +1936,11 @@ def _validate_worker_output(
     worker_type: str,
     *,
     extra_type_map: dict[str, str] | None = None,
+    require_compatibility: bool = False,
 ) -> list[str]:
-    """Legacy YAML-worker gate. Type-A Phase-1 uses ``accept_phase1_args`` only.
+    """Validate legacy worker output without treating old stored cards as new submissions.
+
+    Type-A Phase 1 uses ``accept_phase1_args`` instead.
 
     File-format errors come from ``_validate_digest_content``. Semantic rules
     (participants, ownership, Narration) reuse ``validate_worker_tool_args``
@@ -1963,7 +1972,7 @@ def _validate_worker_output(
 
         bag = _tool_args_from_parsed_block(assigned, parsed, body)
         for err in digest_tools.validate_worker_tool_args(
-            assigned, bag, user_subjects=user_subjects
+            assigned, bag, user_subjects=user_subjects, require_compatibility=require_compatibility
         ):
             errors.append(f"line {line_no}: {err}")
 
@@ -4480,7 +4489,7 @@ def _run_validated_worker(
     message_start_id: int | None = None,
     message_end_id: int | None = None,
 ) -> ValidatedWorkerResult | WorkerFailure:
-    """Validate worker output via forced submit/patch tool calls + code render."""
+    """Keep per-type outputs on the new guidance contract even after retry exhaustion."""
     last_content = ""
     last_errors: list[str] = []
     previous_args: dict[str, Any] = {}
@@ -4574,6 +4583,7 @@ def _run_validated_worker(
                 active_type,
                 previous_args,
                 user_subjects=_decision_user_subjects(),
+                require_compatibility=True,
             )
             if not errors:
                 try:
@@ -4637,7 +4647,7 @@ def _run_validated_worker(
                 message_start_id=message_start_id,
                 message_end_id=message_end_id,
             )
-            errors = list(_validate_worker_output(content, active_type))
+            errors = list(_validate_worker_output(content, active_type, require_compatibility=True))
             for err in errors:
                 m = re.search(r"returned type (\S+)", err)
                 if m:
@@ -4715,6 +4725,17 @@ def _run_validated_worker(
             message_end_id=message_end_id,
         )
         blocks = _worker_result_blocks(dirty_content)
+        if any(
+            str(block.get("type", "")) in {"decision", "procedure"}
+            and any(
+                err.startswith("compatibility")
+                for err in digest_tools.validate_worker_tool_args(
+                    str(block["type"]), block, require_compatibility=True
+                )
+            )
+            for block in blocks
+        ):
+            blocks = ()
         usable = bool(blocks) or _is_skip_only_content(dirty_content)
         if usable:
             _log(
@@ -4916,7 +4937,7 @@ def _phase1_prompt(
     teach: str = "",
     date_str: str | None = None,
 ) -> str:
-    """Point Phase-1 at the leftover board date so 08:00 catch-up cannot target wall today."""
+    """Teach explicit scope and pin the board date so catch-up cannot target wall today."""
     board_date = date_str or hermes_local_today_str()
     daily_path = daily_staging_path(_hermes_home(), board_date)
     shared = _build_digest_shared_context(
@@ -4935,7 +4956,10 @@ def _phase1_prompt(
         "Each blocks[] item is FLAT: type const + sibling fields (no nested "
         "event/fact/procedure/decision objects). Put event cards first; details "
         "may related: same-batch temp_id or week-alive mem-ids. Event related "
-        "is fact/procedure/decision only (never another event id). Slot strings "
+        "is fact/procedure/decision only (never another event id). Every decision "
+        "and procedure must include all six compatibility fields. Use null for "
+        "unknown dimensions, 'any' only when explicitly unrestricted, and empty "
+        "lists when no constraints or exclusions are supported. Slot strings "
         "have maxLength; assembled body is <= 500 chars (code truncates). Do not emit "
         "free-form YAML/JSON in assistant text.\n"
         f"Closed enums: confidence={list(digest_tools.CONFIDENCE_ENUM)}; "

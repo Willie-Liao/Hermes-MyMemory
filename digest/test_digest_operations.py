@@ -1084,33 +1084,12 @@ def test_merge_two_plain_facts_with_cast_becomes_narration():
 
 
 def test_merge_unions_procedure_keyword_canonicals_and_originals():
+    """Keep bilingual keyword variants when both procedures share the same scope."""
     operations = _operations()
-    survivor = {
-        **_block("mem-p-surv"),
-        "type": "procedure",
-        "body": "Obstacle: old; Solution: old fix",
-        "procedure_keywords": [{"canonical": "venue", "originals": ["场馆"]}],
-    }
-    absorbed = {
-        **_block("mem-p-abs"),
-        "type": "procedure",
-        "body": "Obstacle: other; Solution: other fix",
-        "procedure_keywords": [{"canonical": "venue", "originals": ["场地"]}],
-    }
-    merged = operations.apply_operation(
-        {
-            "operation": "merge",
-            "survivor_id": "mem-p-surv",
-            "absorbed_ids": ["mem-p-abs"],
-            "reason": "same booking step",
-            "procedure": {
-                "obstacle": "the booking step was unclear",
-                "solution": "book the venue first",
-                "procedure_keywords": [{"canonical": "venue", "originals": ["场馆"]}],
-            },
-        },
-        [survivor, absorbed],
+    survivor, absorbed = _procedure_cards(
+        [_keyword("venue", ["场馆"])], [_keyword("venue", ["场地"])],
     )
+    merged = operations.apply_operation(_merge_op(survivor["procedure_keywords"]), [survivor, absorbed])
     out = next(block for block in merged if block["id"] == "mem-p-surv")
     assert out["body"].startswith("Obstacle: the booking step")
     assert "old fix" not in out["body"]
@@ -1126,14 +1105,19 @@ def _keyword(canonical: str, originals: list[str] | None = None) -> dict:
     return {"canonical": canonical, "originals": list(originals or [])}
 
 
+_BOOKING_SCOPE = {"task": "Reserve a venue", "audience": None, "situation": None,
+                  "intent": "Book a space", "constraints": [], "exclusions": []}
+
+
 def _procedure_cards(survivor_keywords: list[dict], absorbed_keywords: list[dict]):
-    """Two procedure cards whose keyword lists are the merge pool."""
+    """Separate keyword-pool behavior from applicability by giving both cards one scope."""
     survivor = {
         **_block("mem-p-surv"),
         "type": "procedure",
         "importance": 5,
         "body": "Obstacle: old; Solution: old fix",
         "procedure_keywords": survivor_keywords,
+        "compatibility": dict(_BOOKING_SCOPE),
     }
     absorbed = {
         **_block("mem-p-abs"),
@@ -1141,11 +1125,13 @@ def _procedure_cards(survivor_keywords: list[dict], absorbed_keywords: list[dict
         "importance": 2,
         "body": "Obstacle: other; Solution: other fix",
         "procedure_keywords": absorbed_keywords,
+        "compatibility": dict(_BOOKING_SCOPE),
     }
     return survivor, absorbed
 
 
 def _merge_op(nest_keywords: list[dict]) -> dict:
+    """Make keyword tests exercise the same scoped merge format as the proposer."""
     return {
         "operation": "merge",
         "survivor_id": "mem-p-surv",
@@ -1155,8 +1141,69 @@ def _merge_op(nest_keywords: list[dict]) -> dict:
             "obstacle": "the booking step was unclear",
             "solution": "book the venue first",
             "procedure_keywords": nest_keywords,
+            "compatibility": dict(_BOOKING_SCOPE),
         },
     }
+
+
+def test_merge_preserves_scope_and_rejects_conflicting_scopes():
+    """Keep submitted and patched scope intact through apply and daily YAML reload."""
+    import yaml
+    from digest_tools import merge_operations_patch
+
+    operations = _operations()
+    digest = load_plugin_module("digest.py", "memory_digest_scope_roundtrip")
+    keywords = [_keyword(name) for name in ("venue", "book", "remind")]
+    survivor, absorbed = _procedure_cards(keywords, keywords)
+    scope = {"task": "Reserve a venue", "audience": "any", "situation": None,
+             "intent": "Book a space", "constraints": ["Deposit waived"], "exclusions": []}
+    for kind in ("procedure", "decision"):
+        survivor["type"] = absorbed["type"] = kind
+        survivor.pop("compatibility", None)
+        absorbed["compatibility"] = scope
+        op = _merge_op(keywords)
+        if kind == "decision":
+            del op["procedure"]
+            op[kind] = {"kind": "Preference", "subject": "user", "ruling": "prefers early bookings"}
+        op[kind]["compatibility"] = scope
+        blocks = {b["id"]: b for b in (survivor, absorbed)}
+        assert any("compatibility" in e for e in operations.validate_operation(op, blocks, blocks_by_id=blocks))
+        assert operations.apply_operation(op, [survivor, absorbed]) == [survivor, absorbed]
+        survivor["compatibility"] = dict(scope, task="Book a venue", situation="School event")
+        absorbed["compatibility"] = dict(scope, intent="Reserve event space", exclusions=["Public events"])
+        combined = dict(scope, task="Reserve a school event venue", situation="School event",
+                        intent="Reserve event space", exclusions=["Public events"])
+        op[kind]["compatibility"] = combined
+        assert not operations.validate_operation(op, blocks, blocks_by_id=blocks)
+        merged = operations.apply_operation(op, [survivor, absorbed])
+        assert len(merged) == 1 and merged[0]["compatibility"] == combined
+        assert not any(item.operation == "merge" for item in operations.build_update_operations(
+            [survivor, absorbed], [dict(absorbed, merge_into=survivor["id"])],
+        ))
+        patched = merge_operations_patch([op], {
+            "replace_index": 0, "operation_patch": {kind: dict(op[kind])},
+        })[0]
+        saved = operations.apply_operation(patched, [survivor, absorbed])[0]
+        rendered = digest._render_digest_block(saved, saved["body"])
+        assert yaml.safe_load(rendered.split("---", 2)[1])["compatibility"] == combined
+        for wrong in (dict(combined, audience=None), dict(combined, situation=" ANY "),
+                      dict(combined, constraints=[]), dict(combined, exclusions=[]),
+                      dict(combined, constraints=["Deposit waived", "Deposit waived"]),
+                      dict(combined, constraints=["Invented prerequisite"]),
+                      {"task": "Reserve a venue"}, None):
+            op[kind]["compatibility"] = wrong
+            assert any("compatibility" in e for e in operations.validate_operation(op, blocks, blocks_by_id=blocks))
+            assert operations.apply_operation(op, [survivor, absorbed]) == [survivor, absorbed]
+        op[kind].pop("compatibility")
+        assert any("compatibility" in e for e in operations.validate_operation(op, blocks, blocks_by_id=blocks))
+        op[kind]["compatibility"] = combined
+        survivor["compatibility"] = dict(scope, constraints=["Deposit required"])
+        assert any("compatibility" in e for e in operations.validate_operation(op, blocks, blocks_by_id=blocks))
+        survivor["compatibility"] = dict(scope, audience="Parents")
+        assert any("compatibility" in e for e in operations.validate_operation(op, blocks, blocks_by_id=blocks))
+        survivor["compatibility"] = dict(scope, task=None, situation=None)
+        absorbed["compatibility"] = dict(scope, task=None, situation=None, exclusions=["Public events"])
+        assert any("compatibility" in e for e in operations.validate_operation(op, blocks, blocks_by_id=blocks))
 
 
 def test_merge_keeps_six_procedure_canonicals():
@@ -1501,16 +1548,20 @@ def test_merge_decision_nest_rejects_third_party_ruling():
 
 
 def test_merge_into_nest_slots_parses_decision_predicate():
+    """Carry scope into code-generated decision nests while preserving the predicate."""
     operations = _operations()
     slots = operations._merge_into_nest_slots(
         {
             "id": "mem-d",
             "type": "decision",
             "body": "Decision: user wants tea",
+            "compatibility": _BOOKING_SCOPE,
         },
         "decision",
     )
     assert slots is not None
+    assert slots["compatibility"] == _BOOKING_SCOPE
+    assert slots["compatibility"] is not _BOOKING_SCOPE
     assert slots.get("subject") == "user"
     assert slots.get("ruling") == "wants tea"
     assert "Decision:" not in slots.get("ruling", "")

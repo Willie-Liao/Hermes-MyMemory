@@ -111,7 +111,7 @@ def iter_daily_files() -> list[Path]:
 
 @dataclass(frozen=True)
 class SliceBlock:
-    """One typed daily card stripped to the clause the map prompt is allowed to see."""
+    """Limit synthesis to the daily clause and source scope rather than the full transcript."""
 
     id: str
     day: date
@@ -129,6 +129,7 @@ class SliceBlock:
     week_key: str
     entity_key: str
     procedure_keywords: tuple[dict[str, Any], ...] = ()
+    compatibility: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -264,6 +265,7 @@ def _slice_block(
     body: str,
     degree: int,
 ) -> SliceBlock | None:
+    """Carry source scope into reduction instead of reconstructing it from a solution."""
     mem_id = str(fm.get("id") or "").strip()
     kind = str(fm.get("type") or "").strip().casefold()
     if not mem_id:
@@ -288,6 +290,8 @@ def _slice_block(
         week_key=week_key_for(day),
         entity_key=normalize_entity_key(entity),
         procedure_keywords=_procedure_keywords_from_fm(fm),
+        compatibility=dict(fm["compatibility"]) if kind in {"decision", "procedure"}
+        and isinstance(fm.get("compatibility"), dict) else None,
     )
 
 
@@ -520,6 +524,7 @@ def _cluster_same_type(
             "valid_to": rep.valid_to,
             "weeks": (rep.week_key,) if rep.week_key else (),
             "situation": inverse,
+            **({"compatibility": rep.compatibility} if rep.compatibility is not None else {}),
         }
         if group_type == "decision":
             text = clause_body(rep.clause)

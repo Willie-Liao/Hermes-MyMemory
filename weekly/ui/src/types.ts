@@ -1,4 +1,5 @@
-export type MemoryType = 'fact' | 'procedure' | 'decision_constraint' | 'hypothesis' | 'event';
+/** Accept both decision spellings so scope survives reads of old and new daily cards. */
+export type MemoryType = 'fact' | 'procedure' | 'decision' | 'decision_constraint' | 'hypothesis' | 'event';
 export type ConfidenceType = 'explicit' | 'high' | 'medium' | 'low';
 export type MemoryStatus = 'candidate' | 'approved' | 'rejected';
 
@@ -28,6 +29,15 @@ export interface MemoryBlock {
   entity?: string;
   entity_aliases?: string[];
   procedure_keywords?: ProcedureKeyword[];
+  /** Structured source conditions must survive even a body-only edit. */
+  compatibility?: {
+    task: string | null;
+    audience: string | null;
+    situation: string | null;
+    intent: string | null;
+    constraints: string[];
+    exclusions: string[];
+  };
   valid_from?: string;
   valid_to?: string;
   involves?: string[];

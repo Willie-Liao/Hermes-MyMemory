@@ -30,6 +30,28 @@ def _payload() -> MonthlyPayload:
     )
 
 
+def test_monthly_compatibility_round_trips_without_changing_legacy_rows():
+    """Keep both card kinds readable when only some rows have structured scope."""
+    from monthly_writer import payload_from_dict
+
+    scope = {"task": "Draft a reminder", "audience": "any", "situation": None,
+             "intent": "Request action", "constraints": [], "exclusions": ["Personal routine"]}
+    raw = payload_to_dict(_payload())
+    raw["key_decisions"] = [
+        {"id": "decision-one", "text": "Be concise", "why_it_matters": "Avoid ambiguity", "evidence": ["daily-d"], "compatibility": scope},
+        {"id": "decision-legacy", "text": "Be factual", "why_it_matters": "Avoid ambiguity", "evidence": ["daily-old"], "exceptions": "Legacy exception"},
+    ]
+    raw["key_procedures"] = [
+        {"id": "procedure-one", "solution": "Name the deadline", "insight": "Clarify timing", "evidence": ["daily-p"], "compatibility": scope},
+    ]
+    restored = loads(dump_yaml(payload_from_dict(raw)))
+    assert restored.key_decisions[0].compatibility == scope
+    assert restored.key_procedures[0].compatibility == scope
+    assert restored.key_decisions[1].compatibility is None
+    assert restored.key_decisions[1].exceptions == "Legacy exception"
+    assert "compatibility" not in payload_to_dict(restored)["key_decisions"][1]
+
+
 def test_yaml_round_trip_byte_identical(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     payload = _payload()

@@ -139,6 +139,7 @@ def _filled_args(facts) -> dict:
 
 
 def test_reduce_drops_invented_ids_and_keeps_verbatim():
+    """Preserve a cited ruling and its legacy exceptions when the reducer adds exclusions."""
     facts = mechanical_facts("2026-08")
     real_decision = next(b for b in facts.all_dpe if b.type == "decision")
     real_proc = next(b for b in facts.all_dpe if b.type == "procedure")
@@ -154,6 +155,12 @@ def test_reduce_drops_invented_ids_and_keeps_verbatim():
             {
                 "text": "cross-type blocks stay unmerged and the higher type wins",
                 "why_it_matters": "cited",
+                "exceptions": "Keep manually reviewed exceptions.",
+                "compatibility": {
+                    "task": "Merge matching memory blocks", "audience": None,
+                    "situation": None, "intent": None, "constraints": [],
+                    "exclusions": ["Cross-type merges"],
+                },
                 "evidence": [real_decision.id],
             },
             {
@@ -193,6 +200,8 @@ def test_reduce_drops_invented_ids_and_keeps_verbatim():
     minted = _mint_month_key_id("2026-08", "decision", (real_decision.id,))
     kept = next(row for row in payload.key_decisions if row.id == minted)
     assert kept.text == "cross-type blocks stay unmerged and the higher type wins"
+    assert kept.exceptions == "Keep manually reviewed exceptions.; Cross-type merges"
+    assert kept.compatibility == args["key_decisions"][0]["compatibility"]
     assert real_decision.id in kept.evidence
     assert kept.id.startswith("mem-2026-08-key-decision-")
     assert payload.comparison_with_last_month.empty_reason
@@ -1511,12 +1520,21 @@ def _counts(hits):
 
 
 def test_guidance_share_is_six_when_both_kinds_are_plentiful(tmp_path, monkeypatch):
+    """Check legacy kind quotas and ensure automatic quotas use rescored ordering."""
     from monthly_actions import rank_monthly_guidance
 
     specs = [_key_decision(i) for i in range(14)] + [_key_procedure(i, cosine=0.95) for i in range(8)]
     _write_ranked_month(tmp_path, monkeypatch, specs)
     hits = rank_monthly_guidance("zzzz guidance probe", staging=tmp_path, limit=12)
     assert _counts(hits) == (6, 6)
+
+    # Only two decision slots: a supported row below the old cutoff can now win.
+    wanted = specs[4][0].id
+    automatic = rank_monthly_guidance(
+        "zzzz guidance probe", staging=tmp_path, limit=4,
+        compatibility_check=lambda identity, *_: (True, {"task": 0.9} if identity.endswith(wanted) else {}),
+    )
+    assert wanted in {h["row"].id for h in automatic}
 
 
 def test_guidance_spills_unused_procedure_slots_to_decisions(tmp_path, monkeypatch):

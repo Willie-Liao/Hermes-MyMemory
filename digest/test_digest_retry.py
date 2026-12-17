@@ -5,6 +5,8 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
+
 _mymemory = Path(__file__).resolve().parent.parent
 if str(_mymemory) not in sys.path:
     sys.path.insert(0, str(_mymemory))
@@ -239,6 +241,7 @@ def test_event_first_is_nothing_durable_false_when_detail_has_blocks():
 def test_detail_workers_append_when_event_skips_but_decision_has_blocks(
     tmp_path, monkeypatch
 ):
+    """A valid scoped decision must persist even without an event in the batch."""
     digest = _load_digest()
     monkeypatch.setattr(digest, "get_hermes_home", lambda: tmp_path)
     _write_inflight_state(tmp_path)
@@ -250,6 +253,8 @@ def test_detail_workers_append_when_event_skips_but_decision_has_blocks(
                 "kind": "Decision",
                 "subject": "user",
                 "ruling": "prefers concise review summaries",
+                "compatibility": {"task": "Summarize a review", "audience": None, "situation": None,
+                                  "intent": None, "constraints": [], "exclusions": []},
                 "confidence": "explicit",
                 "importance": 3,
             }
@@ -1020,6 +1025,7 @@ def test_dropped_target_id_merge_is_taught_then_accepted(tmp_path):
 
 
 def test_dropped_merge_raises_when_phase2_refuses_dirty_accept(tmp_path):
+    """Never hand off a known unsafe guidance merge when retries are exhausted."""
     operations = load_plugin_module("operations.py", "memory_digest_retry_merge_fail")
 
     def proposer(existing, new, *, errors, attempt):
@@ -1057,3 +1063,17 @@ def test_dropped_merge_raises_when_phase2_refuses_dirty_accept(tmp_path):
         max_attempts=2,
     )
     assert prepared == []
+
+    scope = {"task": "Write a review", "audience": None, "situation": None,
+             "intent": None, "constraints": [], "exclusions": []}
+    survivor = {**_fact_card("mem-a"), "type": "decision", "compatibility": scope}
+    legacy = {**_fact_card("mem-b"), "type": "decision"}
+    op = {"operation": "merge", "survivor_id": "mem-a", "absorbed_ids": ["mem-b"],
+          "reason": "restatement", "decision": {"kind": "Preference", "subject": "user",
+          "ruling": "prefers short reviews", "compatibility": scope}}
+    with pytest.raises(ValueError, match="compatibility must be complete and valid on every source card"):
+        operations.prepare_operations(
+            [survivor, legacy], [], session_id="s1", run_id="r2",
+            session_dir=tmp_path / "unsafe", max_attempts=1,
+            proposer=lambda *_a, **_kw: [op],
+        )

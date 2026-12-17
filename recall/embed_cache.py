@@ -159,6 +159,7 @@ def _parse_blocks_from_file(path: Path) -> list[dict[str, Any]]:
             "predicate": str(parsed.get("predicate", "")).strip(),
             "confidence": str(parsed.get("confidence", "")).strip(),
             "status": str(parsed.get("status", "")).strip(),
+            "compatibility": parsed.get("compatibility"),
             "related": parsed.get("related", []),
             "body": body.strip()[:500],
             "source_file": source_file,
@@ -283,6 +284,7 @@ def _sidecar_scale_blocks() -> dict[str, dict[str, Any]]:
             "body": str(item.get("text") or ""),
             "scale": "month",
             "kind": item.get("kind") or "",
+            "compatibility": item.get("compatibility"),
             "weeks": list(item.get("weeks") or ()),
             "mem_id": str(item.get("mem_id") or ""),
             "month_key": str(item.get("month_key") or ""),
@@ -381,8 +383,10 @@ def _mean_of_embeddings(cache: Mapping[str, Any]) -> tuple[list[float] | None, f
     return [value / norm for value in mean], norm
 
 
-def mean_direction(cache: dict[str, Any] | None = None) -> list[float] | None:
-    """Return the model-wide cone axis so R2 can subtract the shared direction.
+def mean_direction(
+    cache: dict[str, Any] | None = None, metadata: dict[str, Any] | None = None,
+) -> list[float] | None:
+    """Reuse the request's cache snapshot so R2 needn't decode metadata twice.
 
     Prefer the 01:00 ``mean_dir`` when its width matches this cache. Recompute
     when that vector is missing or stale, so a query before the next rebuild
@@ -398,8 +402,8 @@ def mean_direction(cache: dict[str, Any] | None = None) -> list[float] | None:
         if vec is not None:
             width = len(vec)
             break
-    stored = _numeric_vector(_load_meta().get("mean_dir"))
-    if width is not None and stored is not None and len(stored) == width:
+    stored = _numeric_vector((_load_meta() if metadata is None else metadata).get("mean_dir"))
+    if width is not None and stored is not None and len(stored) == width and all(map(math.isfinite, stored)):
         return stored
     direction, _norm = _mean_of_embeddings(cache)
     return direction
@@ -509,7 +513,7 @@ def incremental_update(
     force: bool = False,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Scan files, compare hashes, re-embed changed blocks, save cache.
+    """Refresh content-addressed vectors without adding compatibility to the search corpus.
 
     Clock callers pass civil ``now`` so Channel 4 stays off the query path:
     skip before 01:00 in the configured zone, and at most once per civil day.
@@ -558,7 +562,45 @@ def incremental_update(
         "removed": len(removed_ids),
     }
 
-    if not to_embed and not removed_ids:
+    compatibility_fields = ("task", "audience", "situation", "intent")
+    old_scopes = _load_meta().get("compatibility") if not force else None
+    if not isinstance(old_scopes, dict):
+        old_scopes = {}
+    scoped: dict[str, dict[str, Any]] = {}
+    pending_scope: list[tuple[str, str, str]] = []
+    for block_id, block in all_blocks.items():
+        scope = block.get("compatibility")
+        if not isinstance(scope, dict):
+            continue
+        if block.get("scale") == "month" and block.get("kind") == "dp":
+            card_id = f"month:{block['month_key']}:{block['mem_id']}"
+        elif block.get("type") in {"decision", "decision_constraint", "procedure"} and str(block.get("source_file", "")).startswith("daily/"):
+            card_id = block_id
+        else:
+            continue
+        parent_hash = hashlib.sha256(json.dumps(scope, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+        entry = scoped.setdefault(card_id, {"hash": parent_hash, "model": "gte-multilingual-base", "vectors": {}})
+        prior = old_scopes.get(card_id) or {}
+        for field in compatibility_fields:
+            text = scope.get(field)
+            if not isinstance(text, str) or not text.strip() or text.strip().casefold() == "any":
+                continue
+            field_hash = hashlib.sha256(text.strip().encode()).hexdigest()
+            previous = (prior.get("vectors") or {}).get(field) or {}
+            if prior.get("model") == entry["model"] and previous.get("hash") == field_hash and previous.get("vector"):
+                entry["vectors"][field] = previous
+            else:
+                pending_scope.append((card_id, field, text.strip()))
+    if pending_scope:
+        try:
+            vectors = encode_fn([text for _, _, text in pending_scope])
+            if len(vectors) != len(pending_scope):
+                raise ValueError("compatibility embedding batch size mismatch")
+            for (card_id, field, text), vector in zip(pending_scope, vectors):
+                scoped[card_id]["vectors"][field] = {"hash": hashlib.sha256(text.encode()).hexdigest(), "vector": vector}
+        except Exception:
+            logger.exception("compatibility vectors unavailable; retry on next refresh")
+    if not to_embed and not removed_ids and scoped == old_scopes:
         logger.info("embed cache: no changes, skip update")
         if stamp_day is not None:
             _stamp_last_checked(load_cache(), stamp_day)
@@ -660,6 +702,8 @@ def incremental_update(
             if isinstance(previous, dict):
                 centroids = previous
         meta["centroids"] = centroids
+        if scoped:
+            meta["compatibility"] = scoped
         save_cache(merged, meta)
     
     logger.info(

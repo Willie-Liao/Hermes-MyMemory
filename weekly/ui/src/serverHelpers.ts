@@ -190,7 +190,7 @@ function parseProcedureKeywordLines(lines: string[]): ProcedureKeyword[] {
   return items;
 }
 
-/** Parse daily YAML so original-language entity_aliases and procedure_keywords survive a later stringify instead of being dropped. */
+/** Preserve structured guidance scope and original-language metadata when Weekly saves a daily card. */
 export function parseMDBlock(fileContent: string, filePath: string): MemoryBlock[] {
   const { fences } = splitDailyWrapup(fileContent);
   const blocks: MemoryBlock[] = [];
@@ -255,7 +255,11 @@ export function parseMDBlock(fileContent: string, filePath: string): MemoryBlock
           let value = line.substring(colonIndex + 1).trim();
           
           // Flow lists: preserve apostrophes inside values; only strip outer quotes per item
-          if (value.startsWith('[') && value.endsWith(']')) {
+          if (key === 'compatibility') {
+            // Daily writers use a JSON flow mapping, which is also valid YAML.
+            const scope = JSON.parse(value) as MemoryBlock['compatibility'];
+            if (scope && typeof scope === 'object' && !Array.isArray(scope)) meta[key] = scope;
+          } else if (value.startsWith('[') && value.endsWith(']')) {
             meta[key] = parseYamlFlowStringList(value);
           } else {
             meta[key] = stripOuterQuotes(value);
@@ -307,6 +311,7 @@ export function parseMDBlock(fileContent: string, filePath: string): MemoryBlock
         procedure_keywords: Array.isArray(meta.procedure_keywords) && meta.procedure_keywords.length
           ? meta.procedure_keywords
           : undefined,
+        compatibility: meta.compatibility,
         valid_from: meta.valid_from,
         valid_to: meta.valid_to,
         involves: Array.isArray(meta.involves) ? meta.involves : undefined,

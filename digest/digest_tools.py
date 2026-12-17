@@ -31,6 +31,35 @@ logger = logging.getLogger("plugins.memory-digest")
 CONFIDENCE_ENUM = ("explicit", "high", "medium", "low")
 FACT_KIND_ENUM = ("Factual", "Narration")
 DECISION_KIND_ENUM = ("Preference", "Decision")
+# Shared by extraction and reduction so the two stages cannot invent competing scope fields.
+COMPATIBILITY_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "description": (
+        "Evidence-supported applicability, separate from the ruling or solution. "
+        "Use null when unknown and 'any' only when explicitly unrestricted. "
+        "Never infer prerequisites or exceptions from missing information."
+    ),
+    "properties": {
+        **{
+            key: {"type": ["string", "null"], "minLength": 1, "maxLength": 300, "description": purpose}
+            for key, purpose in (
+                ("task", "Action and object"),
+                ("audience", "Intended recipient, not merely a mentioned person"),
+                ("situation", "Circumstances that make the guidance relevant"),
+                ("intent", "Expected outcome or deliverable"),
+            )
+        },
+        **{
+            key: {"type": "array", "maxItems": 6, "items": {"type": "string", "minLength": 1, "maxLength": 300}, "description": purpose}
+            for key, purpose in (
+                ("constraints", "Required prerequisites established by evidence"),
+                ("exclusions", "Explicit exceptions established by evidence"),
+            )
+        },
+    },
+    "required": ["task", "audience", "situation", "intent", "constraints", "exclusions"],
+}
 WORKER_STATUS_ENUM = ("candidate",)
 # Phase-2 LLM ops only. create is Phase-1 persist (legacy if a proposer still emits it).
 OP_ENUM = ("update", "merge", "drop", "supersede")
@@ -346,7 +375,7 @@ def merge_slots_for_type(
 
 
 def _merge_nest_object_schema(worker_type: str) -> dict[str, Any]:
-    """JSON Schema for one Option A merge nest (required + minLength: 1)."""
+    """Require guidance scope in both proposer tools so a body rewrite cannot hide it."""
     wt = worker_type.strip().lower()
     if wt == "event":
         return {
@@ -386,11 +415,13 @@ def _merge_nest_object_schema(worker_type: str) -> dict[str, Any]:
             "type": "object",
             "additionalProperties": False,
             "description": (
-                "Use ONLY when survivor type is procedure. All fields REQUIRED "
-                "non-empty. Do not also send event/decision/fact."
+                "Use only for a procedure survivor. Write one faithful six-field compatibility "
+                "object from all source scopes. Keep every source constraint and exclusion verbatim; "
+                "do not merge if scope is missing or cannot be combined without changing applicability."
             ),
-            "required": ["obstacle", "solution", "procedure_keywords"],
+            "required": ["obstacle", "solution", "procedure_keywords", "compatibility"],
             "properties": {
+                "compatibility": COMPATIBILITY_SCHEMA,
                 "obstacle": {
                     "type": "string",
                     "minLength": 1,
@@ -409,11 +440,13 @@ def _merge_nest_object_schema(worker_type: str) -> dict[str, Any]:
             "type": "object",
             "additionalProperties": False,
             "description": (
-                "Use ONLY when survivor type is decision. All fields REQUIRED "
-                "non-empty. Do not also send event/procedure/fact."
+                "Use only for a decision survivor. Write one faithful six-field compatibility "
+                "object from all source scopes. Keep every source constraint and exclusion verbatim; "
+                "do not merge if scope is missing or cannot be combined without changing applicability."
             ),
-            "required": ["kind", "subject", "ruling"],
+            "required": ["kind", "subject", "ruling", "compatibility"],
             "properties": {
+                "compatibility": COMPATIBILITY_SCHEMA,
                 "kind": {
                     "type": "string",
                     "enum": list(DECISION_KIND_ENUM),
@@ -621,8 +654,9 @@ def validate_worker_tool_args(
     args: Mapping[str, Any] | None,
     *,
     user_subjects: frozenset[str] | set[str] | None = None,
+    require_compatibility: bool = False,
 ) -> list[str]:
-    """Reject unusable bilingual aliases and short procedure keyword lists so recall cannot mint a second key."""
+    """Validate new guidance scope without invalidating older stored cards on read."""
     wt = worker_type.strip().lower()
     errors = list(validate_worker_slot_args(wt, args))
     bag = dict(args or {})
@@ -687,6 +721,26 @@ def validate_worker_tool_args(
             errors.append(FACT_NARRATION_TEACH)
         elif is_narration and involve_count < 1:
             errors.append(FACT_NARRATION_TEACH)
+
+    if require_compatibility and wt in {"decision", "procedure"} and "compatibility" not in bag:
+        errors.append("compatibility is required for decisions and procedures")
+    if "compatibility" in bag:
+        scope = bag["compatibility"]
+        if wt not in {"decision", "procedure"}:
+            errors.append("compatibility is only allowed on decisions and procedures")
+        elif not isinstance(scope, Mapping) or set(scope) != set(COMPATIBILITY_SCHEMA["required"]):
+            errors.append("compatibility must contain exactly task, audience, situation, intent, constraints and exclusions")
+        else:
+            for key in ("task", "audience", "situation", "intent"):
+                value = scope[key]
+                if value is not None and (not isinstance(value, str) or not value.strip() or len(value) > 300):
+                    errors.append(f"compatibility.{key} must be null or non-empty text up to 300 characters")
+            for key in ("constraints", "exclusions"):
+                values = scope[key]
+                if not isinstance(values, list) or len(values) > 6 or any(
+                    not isinstance(value, str) or not value.strip() or len(value) > 300 for value in values
+                ):
+                    errors.append(f"compatibility.{key} must be a list of up to six non-empty strings")
 
     if "entity_aliases" in bag:
         aliases = bag.get("entity_aliases")
@@ -1027,7 +1081,9 @@ def _fact_props() -> dict[str, Any]:
 
 
 def _procedure_props() -> dict[str, Any]:
+    """Keep applicability distinct from the procedure's obstacle and solution."""
     return {
+        "compatibility": COMPATIBILITY_SCHEMA,
         "procedure_keywords": _procedure_keywords_prop(),
         "obstacle": _slot_string(
             "Procedure slot; code renders Obstacle:. Combined Obstacle/Solution "
@@ -1045,12 +1101,15 @@ def _procedure_props() -> dict[str, Any]:
 
 
 def _decision_props() -> dict[str, Any]:
-    """Schema text is the only ruling sample on the tool call itself.
+    """Keep applicability separate so a scoped preference is not treated as universal.
+
+    Schema text is the only ruling sample on the tool call itself.
 
     A one-sitting deliverable in this description gets stored as a decision
     and later recalled with no procedure beside it.
     """
     return {
+        "compatibility": COMPATIBILITY_SCHEMA,
         "kind": {
             "type": "string",
             "enum": list(DECISION_KIND_ENUM),
@@ -1096,6 +1155,7 @@ def _schema(name: str, description: str, props: dict[str, Any], required: list[s
 
 
 def submit_schema(worker_type: str) -> dict[str, Any]:
+    """Require explicit scope on newly submitted guidance without changing sparse patches."""
     wt = worker_type.strip().lower()
     if wt == "event":
         return _schema(
@@ -1127,14 +1187,14 @@ def submit_schema(worker_type: str) -> dict[str, Any]:
             "submit_procedure_block",
             "Submit a complete procedure memory block (full slot fill).",
             _procedure_props(),
-            ["obstacle", "solution", "procedure_keywords", "confidence", "importance"],
+            ["obstacle", "solution", "procedure_keywords", "compatibility", "confidence", "importance"],
         )
     if wt == "decision":
         return _schema(
             "submit_decision_block",
             "Submit a complete decision memory block (full slot fill).",
             _decision_props(),
-            ["kind", "subject", "ruling", "confidence", "importance"],
+            ["kind", "subject", "ruling", "compatibility", "confidence", "importance"],
         )
     raise ValueError(f"unknown worker type: {worker_type!r}")
 
@@ -1240,6 +1300,7 @@ def _operations_op_item_schema() -> dict[str, Any]:
 
 
 def submit_operations_schema() -> dict[str, Any]:
+    """Give the proposer a typed place to carry the synthesized guidance scope to writeback."""
     return _schema(
         "submit_operations",
         (
@@ -1249,8 +1310,9 @@ def submit_operations_schema() -> dict[str, Any]:
             "For merge: absorbed_ids is required (the other card ids) and "
             "target_id is not allowed (target_id is only for supersede). "
             "Fill exactly one nest matching survivor type "
-            "(event|procedure|decision|fact); every nest field REQUIRED "
-            "non-empty; code renders body (no free-form body, no concat)."
+            "(event|procedure|decision|fact). Procedure and decision require "
+            "a six-field compatibility object that faithfully combines all source scopes. "
+            "Code renders body (no free-form body, no concat)."
         ),
         {"operations": {"type": "array", "items": _operations_op_item_schema()}},
         ["operations"],
@@ -1289,6 +1351,7 @@ def submit_day_wrapup_schema() -> dict[str, Any]:
 
 
 def patch_operations_schema() -> dict[str, Any]:
+    """Keep a retry from replacing a guidance nest with an incomplete scope."""
     return _schema(
         "patch_operations",
         (
@@ -1306,9 +1369,13 @@ def patch_operations_schema() -> dict[str, Any]:
             "replace_index": {"type": "integer"},
             "operation_patch": {
                 "type": "object",
+                "properties": {
+                    key: _merge_nest_object_schema(key) for key in MERGE_NEST_KEYS
+                },
                 "description": (
-                    "Shallow patch onto one prior op; may include the correct "
-                    "type nest (event|procedure|decision|fact)"
+                    "Shallow patch onto one prior op; sending a type nest replaces "
+                    "it in full. Keep the required compatibility object in any "
+                    "replacement procedure or decision nest."
                 ),
             },
         },
@@ -1330,8 +1397,8 @@ _FLAT_REQUIRED: dict[str, list[str]] = {
         "valid_to",
     ],
     "fact": ["entity", "kind", "content", "confidence", "importance"],
-    "procedure": ["obstacle", "solution", "procedure_keywords", "confidence", "importance"],
-    "decision": ["kind", "subject", "ruling", "confidence", "importance"],
+    "procedure": ["obstacle", "solution", "procedure_keywords", "compatibility", "confidence", "importance"],
+    "decision": ["kind", "subject", "ruling", "compatibility", "confidence", "importance"],
 }
 
 _TEMP_ID_PROP: dict[str, Any] = {
@@ -1489,7 +1556,7 @@ def validate_digest_blocks_args(
     user_subjects: frozenset[str] | set[str] | None = None,
     allow_importance_dirty: bool = False,
 ) -> list[str]:
-    """Validate submit/patch digest_blocks raw args before render (flat oneOf)."""
+    """Keep unscoped new guidance out of the normal Phase 1 save path."""
     bag = dict(args or {})
     if "blocks" not in bag:
         return ["blocks is required"]
@@ -1525,7 +1592,7 @@ def validate_digest_blocks_args(
             if key not in {"type", *WORKER_TYPES}
         }
         for err in validate_worker_tool_args(
-            wt, flat, user_subjects=user_subjects
+            wt, flat, user_subjects=user_subjects, require_compatibility=True
         ):
             errors.append(f"{prefix}: {err}")
         if "importance" in flat and flat.get("importance") is not None:
@@ -1616,7 +1683,7 @@ def digest_blocks_failed_teach(
 def clamp_blocks_importance_dirty(
     args: Mapping[str, Any] | None,
 ) -> dict[str, Any]:
-    """Return a copy of digest args with every block importance clamped to 2."""
+    """Preserve dirty importance recovery without saving unscoped new guidance."""
     bag = dict(args or {})
     raw_blocks = bag.get("blocks")
     if not isinstance(raw_blocks, list):
@@ -1627,9 +1694,14 @@ def clamp_blocks_importance_dirty(
             out_blocks.append(raw)
             continue
         item = dict(raw)
+        wt, flat = _flatten_block_item(item)
+        if wt in {"decision", "procedure"} and any(
+            err.startswith("compatibility")
+            for err in validate_worker_tool_args(wt, flat, require_compatibility=True)
+        ):
+            continue
         present_nests = [k for k in WORKER_TYPES if isinstance(item.get(k), Mapping)]
         if present_nests:
-            wt = str(item.get("type", "")).strip().lower()
             nest_key = wt if wt in present_nests else present_nests[0]
             nest = dict(item[nest_key])
             nest["importance"] = IMPORTANCE_DIRTY
@@ -2299,7 +2371,7 @@ def render_worker_yaml_from_args(
     assistant_response_at: str | None = None,
     generated_at: str | None = None,
 ) -> str:
-    """Serialize accepted args so original-language aliases survive into daily YAML beside English entity.
+    """Keep applicability and original-language aliases structured in daily YAML.
 
     Wall clocks are plugin-stamped so the worker never invents send/reply times.
     """
@@ -2334,6 +2406,7 @@ def render_worker_yaml_from_args(
         "entity",
         "entity_aliases",
         "procedure_keywords",
+        "compatibility",
         "predicate",
         "valid_from",
         "valid_to",
@@ -2354,6 +2427,7 @@ def render_worker_yaml_from_args(
         "entity",
         "entity_aliases",
         "procedure_keywords",
+        "compatibility",
         "predicate",
         "confidence",
         "importance",
@@ -2375,6 +2449,8 @@ def render_worker_yaml_from_args(
         val = parsed[key]
         if key == "procedure_keywords":
             lines.extend(format_procedure_keywords_lines(val))
+        elif key == "compatibility":
+            lines.append(f"{key}: {json.dumps(val, ensure_ascii=False)}")
         elif key in {"sources", "related", "supersedes", "entity_aliases"}:
             lines.append(f"{key}: {_format_list(val)}")
         else:

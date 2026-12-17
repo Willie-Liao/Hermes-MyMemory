@@ -274,6 +274,7 @@ def payload_from_dict(obj: dict[str, Any]) -> MonthlyPayload:
                 importance=int(row.get("importance") or 3),
                 recall_n=float(row.get("recall_n") or 0.0),
                 last_recall_at=str(row.get("last_recall_at") or ""),
+                compatibility=dict(row["compatibility"]) if isinstance(row.get("compatibility"), dict) else None,
             )
             for row in obj.get("key_decisions") or []
             if isinstance(row, dict) and _stored_note(row.get("why_it_matters"))
@@ -297,6 +298,7 @@ def payload_from_dict(obj: dict[str, Any]) -> MonthlyPayload:
                 importance=int(row.get("importance") or 3),
                 recall_n=float(row.get("recall_n") or 0.0),
                 last_recall_at=str(row.get("last_recall_at") or ""),
+                compatibility=dict(row["compatibility"]) if isinstance(row.get("compatibility"), dict) else None,
             )
             for row in obj.get("key_procedures") or []
             if isinstance(row, dict) and _stored_note(row.get("insight"))

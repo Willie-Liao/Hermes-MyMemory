@@ -37,13 +37,17 @@ import {
 const originalHermesHome = process.env.HERMES_HOME;
 const originalCwd = process.cwd();
 const managerRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const expectedHermesHome = path.resolve(managerRoot, '..', '..', '..', '..');
+const expectedHermesHome = fs.mkdtempSync(path.join(os.tmpdir(), 'weekly-home-test-'));
 try {
+  const installedUi = path.join(expectedHermesHome, 'plugins', 'MyMemory', 'weekly', 'ui');
+  fs.mkdirSync(installedUi, { recursive: true });
+  fs.mkdirSync(path.join(expectedHermesHome, 'memories'));
   delete process.env.HERMES_HOME;
-  process.chdir(managerRoot);
-  assert.equal(resolveHermesHome(), expectedHermesHome);
+  process.chdir(installedUi);
+  assert.equal(resolveHermesHome(), fs.realpathSync(expectedHermesHome));
 } finally {
   process.chdir(originalCwd);
+  fs.rmSync(expectedHermesHome, { recursive: true, force: true });
   if (originalHermesHome === undefined) {
     delete process.env.HERMES_HOME;
   } else {

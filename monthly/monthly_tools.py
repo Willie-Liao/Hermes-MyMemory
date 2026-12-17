@@ -10,6 +10,13 @@ if _weekly not in sys.path:
     sys.path.insert(0, _weekly)
 
 from weekly_tools import _schema, merge_field_patch  # noqa: E402
+try:
+    from digest.digest_tools import COMPATIBILITY_SCHEMA
+except ImportError:
+    _digest = str(__import__("pathlib").Path(__file__).resolve().parent.parent / "digest")
+    if _digest not in sys.path:
+        sys.path.insert(0, _digest)
+    from digest_tools import COMPATIBILITY_SCHEMA
 
 __all__ = [
     "merge_field_patch",
@@ -165,6 +172,7 @@ def submit_month_synthesis_schema() -> dict[str, Any]:
                 "items": {
                     "type": "object",
                     "properties": {
+                        "compatibility": COMPATIBILITY_SCHEMA,
                         "text": _judgment_string("Synthesis of the cited decision cards."),
                         "why_it_matters": _judgment_string(
                             "Required. At most 40 words. Why this rule would still change the next time."
@@ -194,6 +202,7 @@ def submit_month_synthesis_schema() -> dict[str, Any]:
                 "items": {
                     "type": "object",
                     "properties": {
+                        "compatibility": COMPATIBILITY_SCHEMA,
                         "trigger": _judgment_string("What starts this procedure."),
                         "problem": _judgment_string("The problem this procedure addresses."),
                         "obstacles": {"type": "array", "items": {"type": "string"}, "minItems": 1},
