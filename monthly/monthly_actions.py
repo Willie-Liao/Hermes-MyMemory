@@ -145,7 +145,8 @@ def generate_month(
 
     An incomplete reduce used to drop the whole month, including sections that
     had already passed. A later retry then paid for those sections again.
-    gaps_only patches the stored gaps and does not rerun the map.
+    gaps_only patches the stored gaps and does not rerun the map. A failed
+    decision scope must not leak into a partially published decision section.
     """
     del reason
     key = parse_month_key(month_key)
@@ -222,6 +223,11 @@ def generate_month(
     if not usage.get("valid") and previous is not None:
         for section in gap_sections:
             carried[section] = getattr(previous, section)
+    if "key_decisions" in gap_sections and any(
+        str(gap).startswith("key_decisions[") and "].compatibility" in str(gap).split()[0]
+        for gap in usage.get("gaps", ())
+    ):
+        carried.setdefault("key_decisions", ())
     payload = replace(
         payload,
         generator=replace(payload.generator, batch_tokens=map_tokens),

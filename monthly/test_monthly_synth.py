@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from monthly_slice import mechanical_facts
 from monthly_synth import (
     _mint_month_key_id,
@@ -57,7 +59,7 @@ def test_lookup_text_joins_only_index_fields():
 
 
 def _filled_args(facts) -> dict:
-    """One valid JSON submit so a unit test does not trip the section retry."""
+    """Keep unrelated section tests on the happy path by supplying valid decision scope."""
     decision = next(block for block in facts.all_dpe if block.type == "decision")
     procedure = next(block for block in facts.all_dpe if block.type == "procedure")
     week = facts.weeks[0] if facts.weeks else "2026-W25"
@@ -98,6 +100,9 @@ def _filled_args(facts) -> dict:
                 "context": "Month planning.",
                 "exceptions": "A one-day reminder does not count.",
                 "evidence": [decision.id],
+                "compatibility": {"task": "Plan the month", "audience": None,
+                                  "situation": None, "intent": None,
+                                  "constraints": [], "exclusions": []},
             }
         ],
         "key_procedures": [
@@ -1217,6 +1222,111 @@ def _write_may_goal():
             ),
         )
     )
+
+
+@pytest.mark.parametrize("bad_scope", ["missing", None, [], {"constraints": "wrong"}])
+def test_generate_month_repairs_only_missing_decision_compatibility(bad_scope):
+    """Protect accepted rows and sections from an overbroad model repair."""
+    from monthly_actions import generate_month
+    from monthly_writer import load_month
+
+    _write_may_goal()
+    args = _filled_args(mechanical_facts("2026-06"))
+    good = args["key_decisions"][0]
+    scope = dict(good["compatibility"])
+    bad = {k: v for k, v in good.items() if k != "compatibility"}
+    if bad_scope != "missing":
+        bad["compatibility"] = {**scope, **bad_scope} if isinstance(bad_scope, dict) else bad_scope
+    args["key_decisions"] = [good, bad]
+    retries = []
+
+    def call(prompt, **kwargs):
+        """Return an out-of-scope overwrite to verify the local merge allowlist."""
+        note = _note_ok(**kwargs)
+        if note is not None:
+            return note
+        name = kwargs["force_tool_name"]
+        props = kwargs["tool_schema"]["parameters"]["properties"]
+        if name == "patch_month_synthesis":
+            retries.append(prompt)
+            assert set(props) == {"decision_compatibility_patches"}
+            assert "key_decisions[1].compatibility" in prompt
+            return _tool_ok(name, {
+                "key_decisions": [], "key_procedures": [],
+                "decision_compatibility_patches": [
+                    {"row_index": 0, "compatibility": {**scope, "task": "wrong"}},
+                    {"row_index": 1, "compatibility": scope},
+                ],
+            })
+        if "key_decisions" in props:
+            assert "compatibility" in props["key_decisions"]["items"]["required"]
+        return _tool_ok(name, {k: args[k] for k in props if k in args})
+
+    result = generate_month("2026-06", call_oneshot=call, force_refresh=True)
+    assert result["outcome"] == "ok"
+    assert len(retries) == 1
+    month = load_month("2026-06")
+    assert [row.compatibility for row in month.key_decisions] == [scope, scope]
+    assert len(month.key_procedures) == 1
+    assert month.key_procedures[0].compatibility is None
+
+
+def test_decision_scope_format_repair_does_not_need_semantic_retry():
+    """A model's trailing comma should not consume the scope repair budget."""
+    from llm_json import loads_lenient
+    from monthly_synth import judgment_gaps
+
+    facts = mechanical_facts("2026-06")
+    args = _filled_args(facts)
+    scope = loads_lenient('{"task":"Plan the month","audience":null,"situation":null,'
+                          '"intent":null,"constraints":[],"exclusions":[],}')
+    args["key_decisions"][0]["compatibility"] = scope
+    assert not judgment_gaps(args, facts, comparison_exempt=True)
+
+
+def test_decision_scope_exhaustion_preserves_previous_and_resumes_without_map():
+    """Do not publish an invalid decision or spend another map call on a scope-only gap."""
+    from monthly_actions import generate_month
+    from monthly_writer import load_month
+
+    _write_may_goal()
+    args = _filled_args(mechanical_facts("2026-06"))
+    decision = args["key_decisions"][0]
+    scope = decision["compatibility"]
+
+    def call(prompt, **kwargs):
+        """Supply valid full sections but fail every targeted repair."""
+        note = _note_ok(**kwargs)
+        if note is not None:
+            return note
+        name = kwargs["force_tool_name"]
+        props = kwargs["tool_schema"]["parameters"]["properties"]
+        return _tool_ok(name, {k: args[k] for k in props if k in args})
+
+    first = generate_month("2026-06", call_oneshot=call, force_refresh=True)
+    assert first["outcome"] == "ok"
+    assert len(first["usage"]["attempts"]) == 4
+    previous = load_month("2026-06").key_decisions
+    decision["text"] = "New decision awaiting scope"
+    del decision["compatibility"]
+    second = generate_month("2026-06", call_oneshot=call, force_refresh=True)
+    assert second["outcome"] == "partial"
+    assert second["pending_sections"] == ["key_decisions"]
+    current = load_month("2026-06").key_decisions
+    assert [(r.id, r.text, r.compatibility) for r in current] == [(r.id, r.text, r.compatibility) for r in previous]
+
+    def retry(prompt, **kwargs):
+        """Permit only the checkpoint's pending compatibility repair."""
+        assert kwargs["force_tool_name"] == "patch_month_synthesis"
+        assert set(kwargs["tool_schema"]["parameters"]["properties"]) == {"decision_compatibility_patches"}
+        return _tool_ok("patch_month_synthesis", {"decision_compatibility_patches": [{"row_index": 0, "compatibility": scope}]})
+
+    resumed = generate_month("2026-06", call_oneshot=retry, gaps_only=True)
+    assert resumed["outcome"] == "ok"
+    assert resumed["map_calls"] == 0
+    row = load_month("2026-06").key_decisions[0]
+    assert row.text == "New decision awaiting scope"
+    assert row.compatibility == scope
 
 
 def test_generate_month_reads_token_caps(tmp_path, monkeypatch):

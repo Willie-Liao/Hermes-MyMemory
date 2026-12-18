@@ -189,7 +189,7 @@ def submit_month_synthesis_schema() -> dict[str, Any]:
                             ),
                         },
                     },
-                    "required": ["text", "why_it_matters", "context", "exceptions", "evidence"],
+                    "required": ["text", "why_it_matters", "context", "exceptions", "evidence", "compatibility"],
                 },
             },
             "key_procedures": {
@@ -354,8 +354,9 @@ def patch_month_synthesis_schema(
     *,
     name: str = "patch_month_synthesis",
     description: str | None = None,
+    decision_scope_rows: tuple[int, ...] = (),
 ) -> dict[str, Any]:
-    """Expose only the named sections so a retry cannot replace the whole month.
+    """Expose only failed sections or decision scopes so accepted judgments cannot be replaced.
 
     A full clone of submit_month_synthesis dropped the first payload and the file
     then copied story seeds. keys are top-level JSON names, not dotted fields.
@@ -365,11 +366,26 @@ def patch_month_synthesis_schema(
     full = submit_month_synthesis_schema()
     wanted = [key for key in (keys or []) if key in full["parameters"]["properties"]]
     props = {key: full["parameters"]["properties"][key] for key in wanted}
+    if decision_scope_rows:
+        props["decision_compatibility_patches"] = {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": len(decision_scope_rows),
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "row_index": {"type": "integer", "enum": list(decision_scope_rows)},
+                    "compatibility": COMPATIBILITY_SCHEMA,
+                },
+                "required": ["row_index", "compatibility"],
+            },
+        }
     schema = _schema(
         name,
         description
-        or "Return JSON for only these failed sections. Do not repeat sections that already passed.",
+        or "Return JSON for only the requested repairs. Do not repeat content that already passed.",
         props,
-        wanted,
+        list(props),
     )
     return schema

@@ -59,6 +59,7 @@ from monthly_slice import (  # noqa: E402
     week_key_for,
 )
 from monthly_tools import (  # noqa: E402
+    COMPATIBILITY_SCHEMA,
     merge_field_patch,
     patch_month_synthesis_schema,
 )
@@ -113,10 +114,10 @@ REDUCE_PREFIX = (
     "Cite only ids from the card lines. Write trigger and context as the general situation shared by the cited card lines; use the situation column when present. Do not copy dates, file names, or the Beginning/Course/Outcome/Obstacle labels. "
     "summary must be an array of one-line stories (text + weeks); never glue two seeds into one string. "
     "Do not invent obstacles or exceptions. "
-    "For each decision and procedure, write compatibility from cited card conditions when supported. "
+    "Every key decision requires a compatibility object; procedures may omit it when unsupported. "
     "Keep distinct scopes in separate rows. Generalize only what the evidence supports. "
-    "Use null for an uncertain dimension; never turn missing evidence into 'any'. "
-    "Preserve cited restrictions and exclusions; omit compatibility if the sources do not establish scope. "
+    "Use null for an uncertain dimension; use 'any' only if explicitly unrestricted. "
+    "Preserve cited restrictions and exclusions; use [] for unsupported constraints or exclusions. "
     "Inside the tool arguments, user_image.goal_alignment, user_image.decision_preference, "
     "and user_image.behavior_pattern must each be an object with non-empty text and card ids. "
     "A sentence in thinking does not count. "
@@ -970,6 +971,24 @@ def _row_gaps(
     return gaps
 
 
+def decision_compatibility_errors(scope: Any) -> list[str]:
+    """Explain invalid scope without asking the model to invent unsupported conditions."""
+    if not isinstance(scope, dict) or set(scope) != set(COMPATIBILITY_SCHEMA["required"]):
+        return ["must be an object with exactly task, audience, situation, intent, constraints and exclusions"]
+    errors = []
+    for field in ("task", "audience", "situation", "intent"):
+        value = scope[field]
+        if value is not None and (not isinstance(value, str) or not value.strip() or len(value) > 300):
+            errors.append(f".{field} must be null or nonblank text up to 300 characters")
+    for field in ("constraints", "exclusions"):
+        values = scope[field]
+        if not isinstance(values, list) or len(values) > 6 or any(
+            not isinstance(value, str) or not value.strip() or len(value) > 300 for value in values
+        ):
+            errors.append(f".{field} must be a list of up to six nonblank strings (300 characters each)")
+    return errors
+
+
 def judgment_gaps(
     args: Mapping[str, Any],
     facts: MechanicalFacts,
@@ -1072,6 +1091,11 @@ def judgment_gaps(
                     foreign_kind,
                 )
             )
+            if key == "key_decisions":
+                gaps.extend(
+                    f"{key}[{index}].compatibility{error if error.startswith('.') else ' ' + error}"
+                    for error in decision_compatibility_errors(row.get("compatibility"))
+                )
     focus = args.get("next_month_focus")
     if not isinstance(focus, list) or not focus:
         gaps.append("next_month_focus is empty")
@@ -1281,8 +1305,20 @@ def synthesize_month(
             judged_row = rows[-1]
         else:
             sections = _section_keys(gaps)
-            schema = patch_month_synthesis_schema(sections)
+            decision_gaps = [line for line in gaps if _section_keys([line]) == ["key_decisions"]]
+            scope_rows: tuple[int, ...] = ()
+            if decision_gaps and all("].compatibility" in line.split()[0] for line in decision_gaps):
+                scope_rows = tuple(sorted({int(line.split("[", 1)[1].split("]", 1)[0]) for line in decision_gaps}))
+                sections.remove("key_decisions")
+            schema = patch_month_synthesis_schema(sections, decision_scope_rows=scope_rows)
             teaching = "Fix only these gaps:\n" + "\n".join(f"- {line}" for line in gaps)
+            if scope_rows:
+                teaching += (
+                    "\nFor the indicated zero-based row indexes, return only their compatibility "
+                    "objects in decision_compatibility_patches. Use the row and its cited cards. "
+                    "Use null for unsupported dimensions and [] for unsupported constraints or exclusions. "
+                    "Do not rewrite decision text, evidence, or any passing row."
+                )
             call_prompt = (
                 f"{prompt}\n\nPrevious JSON:\n"
                 f"{json.dumps(merged, ensure_ascii=False)}\n\n{teaching}"
@@ -1317,7 +1353,22 @@ def synthesize_month(
                 continue
             incoming = result.get("tool_args") if isinstance(result.get("tool_args"), dict) else {}
             received = True
-            merged = merge_field_patch(merged, incoming)
+            merged = merge_field_patch(merged, {key: incoming[key] for key in sections if key in incoming})
+            patches = incoming.get("decision_compatibility_patches")
+            if scope_rows and isinstance(patches, list):
+                decisions = list(merged["key_decisions"])
+                targets = [patch["row_index"] for patch in patches if isinstance(patch, dict)
+                           and type(patch.get("row_index")) is int]
+                for patch in patches:
+                    if not isinstance(patch, dict) or set(patch) != {"row_index", "compatibility"}:
+                        continue
+                    index = patch["row_index"]
+                    if type(index) is not int or index not in scope_rows or targets.count(index) != 1:
+                        continue
+                    scope = patch["compatibility"]
+                    if not decision_compatibility_errors(scope):
+                        decisions[index] = {**decisions[index], "compatibility": scope}
+                merged["key_decisions"] = decisions
             judged_row = {
                 "n": attempt,
                 "tool": schema["name"],
