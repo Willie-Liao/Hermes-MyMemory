@@ -486,6 +486,110 @@ def _unit_residual(
     return [value / norm for value in projected]
 
 
+def _unit_plain(vec: Sequence[float]) -> list[float] | None:
+    """Unit-length scope vector with the cone left on, so field cosine is not flattened.
+
+    Residual scope rows sit near zero, and a variance weight on that noise cannot
+    separate cards. Body channels still residualize. These four columns do not.
+    """
+    coords = [float(value) for value in vec]
+    if not coords or not all(map(math.isfinite, coords)):
+        return None
+    norm = math.sqrt(sum(value * value for value in coords))
+    if norm == 0.0:
+        return None
+    return [value / norm for value in coords]
+
+
+def _scope_variance_weights(rows: Sequence[Mapping[str, Any]]) -> dict[str, float]:
+    """Give a scope more voice only when this candidate set actually splits on it.
+
+    A flat column cannot separate cards, so it must not take weight from a column
+    that does. When every column is flat the weights stay equal, and a missing
+    field counts as 0 so an empty scope is not a free pass.
+    """
+    if not rows:
+        return {field: 0.25 for field in _CONTEXT_FIELDS}
+    width = len(rows)
+    variances: list[float] = []
+    for field in _CONTEXT_FIELDS:
+        values = [
+            float(row.get(field) or 0.0) if isinstance(row, Mapping) else 0.0
+            for row in rows
+        ]
+        mean = sum(values) / width
+        variances.append(sum((value - mean) ** 2 for value in values) / width)
+    total = sum(variances)
+    if total <= 1e-12:
+        return {field: 0.25 for field in _CONTEXT_FIELDS}
+    return {field: variances[index] / total for index, field in enumerate(_CONTEXT_FIELDS)}
+
+
+def _scope_weighted(scores: Mapping[str, Any], weights: Mapping[str, float]) -> float:
+    """Collapse the four scope cosines without letting a missing field raise the rest.
+
+    The weights are this query's column variances. Renormalizing over the fields
+    a card happened to fill would reward a card for omitting the hard scope.
+    """
+    return round(
+        sum(
+            float(weights.get(field) or 0.0) * float(scores.get(field) or 0.0)
+            for field in _CONTEXT_FIELDS
+        ),
+        6,
+    )
+
+
+def _apply_scope_order(hits: list[Any], *, state: dict[str, Any], relock: bool = True) -> None:
+    """Lock variance weights on the scope-eligible rows, then drop those under the admission cutoff.
+
+    The weights describe the whole eligible set. Dropping the weak rows first
+    would make a flat column look informative. A second pass keeps the locked
+    weights so the cutoff is the same number for every card in the tier.
+    """
+    from monthly_actions import _SCOPE_ADMIT
+
+    if relock or not state.get("weights"):
+        weights = _scope_variance_weights(
+            [
+                hit.get("compatibility") if isinstance(hit.get("compatibility"), Mapping) else {}
+                for hit in hits
+            ]
+        )
+        state["weights"] = weights
+        finals: list[float] = []
+        for hit in hits:
+            scores = hit.get("compatibility")
+            if not isinstance(scores, dict):
+                continue
+            final = _scope_weighted(scores, weights)
+            scores["final"] = final
+            scores["weights"] = dict(weights)
+            finals.append(final)
+        state["leader"] = max(finals) if finals else None
+    else:
+        weights = state["weights"]
+        for hit in hits:
+            scores = hit.get("compatibility")
+            if not isinstance(scores, dict):
+                continue
+            scores["final"] = _scope_weighted(scores, weights)
+            scores["weights"] = dict(weights)
+    cutoff = float(_SCOPE_ADMIT)
+    state["cutoff"] = cutoff
+    kept: list[Any] = []
+    dropped: list[Any] = []
+    for hit in hits:
+        scores = hit.get("compatibility")
+        final = scores.get("final") if isinstance(scores, dict) else None
+        if isinstance(final, (int, float)) and not isinstance(final, bool) and float(final) >= cutoff:
+            kept.append(hit)
+        else:
+            dropped.append(hit)
+    hits[:] = kept
+    state["below_cutoff"] = dropped
+
+
 def linked_event_scores(
     query_vec: Sequence[float] | None,
     targets: Mapping[str, Sequence[str]],
@@ -954,6 +1058,7 @@ def _daily_dp_from_vectors(
             lookups[rec.block_id] = units
             view_names[rec.block_id] = names
     query_unit = _unit_residual(query_vec, mean_dir)
+    deferred_scope = bool(scope_candidates is not None and getattr(scope_candidates, "prepare", None))
     scored: list[dict[str, Any]] = []
     for rec in live:
         views = lookups.get(rec.block_id) or []
@@ -974,9 +1079,13 @@ def _daily_dp_from_vectors(
         else:
             via = "card"
         parsed = rec.parsed
-        if scope_candidates is not None and combined < _GUIDANCE_COS_GATE_DAILY:
-            if scope_candidates(rec.block_id, parsed.get("compatibility")):
-                combined, via = _GUIDANCE_COS_GATE_DAILY, "compatibility"
+        if (
+            not deferred_scope
+            and scope_candidates is not None
+            and combined < _GUIDANCE_COS_GATE_DAILY
+            and scope_candidates(rec.block_id, parsed.get("compatibility"))
+        ):
+            combined, via = _GUIDANCE_COS_GATE_DAILY, "compatibility"
         strength = strength_value(
             recall_n=float(parsed.get("recall_n") or 0.0),
             first_seen=parsed.get("first_seen") or parsed.get("valid_from"),
@@ -994,7 +1103,19 @@ def _daily_dp_from_vectors(
             }
         )
     above = [item for item in scored if item["above"]]
-    if compatibility_check is not None:
+    if deferred_scope and compatibility_check is not None:
+        # Same admission as monthly: every daily card, then the cutoff, then body rank.
+        eligible: list[dict[str, Any]] = []
+        for item in scored:
+            rec = item["rec"]
+            admit, scores = compatibility_check(rec.block_id, rec.parsed.get("compatibility"))
+            if not admit:
+                continue
+            item["compatibility"] = scores
+            eligible.append(item)
+        scope_candidates.prepare(eligible)
+        above = eligible
+    elif compatibility_check is not None:
         checked = []
         for item in sorted(above, key=lambda hit: -hit["rank"])[:16]:
             rec = item["rec"]
@@ -1007,12 +1128,23 @@ def _daily_dp_from_vectors(
         return f"## Memory / recall  channel=miss  q={query}\n"
 
     def _order(item: dict[str, Any]) -> tuple:
-        """Use compatibility within existing near-ties until replay supports stronger weights."""
-        scores = item.get("compatibility") or {}
+        """Order scope-admitted daily cards by body rank. The older filter still breaks ties with the field sum.
+
+        A scope score already decided which cards remain. Sorting by it again
+        would put a weaker outcome ahead of the closer daily fix.
+        """
         rank = float(item["rank"])
         bucket = math.floor(rank / _GUIDANCE_TIE_EPS + 1e-9)
-        return (-bucket, -sum(max(score, 0.0) for score in scores.values()), -rank,
-                -item["s_card"], item["rec"].block_id)
+        if deferred_scope:
+            return (-bucket, -rank, -item["s_card"], item["rec"].block_id)
+        scores = item.get("compatibility") or {}
+        total = 0.0
+        if isinstance(scores, Mapping):
+            for key, score in scores.items():
+                if key == "final" or isinstance(score, bool) or not isinstance(score, (int, float)):
+                    continue
+                total += max(float(score), 0.0)
+        return (-bucket, -total, -rank, -item["s_card"], item["rec"].block_id)
 
     above.sort(key=_order)
     by_kind: dict[str, list[dict[str, Any]]] = {"decision": [], "procedure": []}
@@ -1194,58 +1326,60 @@ def _guidance_recall(
     trace["contextual"] = contextual
     compatibility_trace = trace.setdefault("compatibility", [])
     rejected_monthly = False
+    scope_state: dict[str, Any] = {"weights": None, "leader": None}
+
+    def _cached_scope_scores(card_id, scope) -> dict[str, float]:
+        """Read this card's four cosines from the 01:00 rows already multiplied for this query.
+
+        A hash miss means the card text changed after that cache, so those rows
+        belong to a different scope and must not score this one.
+        """
+        if not isinstance(scope, Mapping):
+            return {}
+        entry = scopes.get(card_id) or {}
+        digest = hashlib.sha256(json.dumps(dict(scope), sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+        if digest != entry.get("hash"):
+            return {}
+        found = matched.get(card_id) or {}
+        return {field: float(found.get(field) or 0.0) for field in _CONTEXT_FIELDS if field in found}
+
+    request_profile: dict[str, Any] = {}
+
+    def _phrase_in(phrase: str, text: str) -> bool:
+        """Match a whole constraint phrase so a shorter word inside it is not support.
+
+        A missing phrase is not itself a contradiction. Negation and exclusions
+        are the contradictions, and they need the same boundary.
+        """
+        if not phrase or not text:
+            return False
+        return re.search(r"(?<![a-z0-9])" + re.escape(phrase) + r"(?![a-z0-9])", text) is not None
 
     def compatibility_check(card_id, scope, request=None, vector=None):
-        """Require task evidence before ranking, without treating weak similarity as contradiction."""
+        """Admit on the four cached cosines, and reject only a contradiction or an unsupported prerequisite.
+
+        A card constraint that the message does not repeat word for word used to
+        fail the card. That wording is now unknown. A request prerequisite still
+        blocks until the card or the message supports it, and an exclusion or a
+        negated constraint still rejects.
+        """
         nonlocal rejected_monthly
-        if request is False:  # Candidate promotion: verify the cached scope before admitting it.
-            if not field_ready or not isinstance(scope, Mapping):
-                return False
-            entry = scopes.get(card_id) or {}
-            digest = hashlib.sha256(json.dumps(dict(scope), sort_keys=True, ensure_ascii=False).encode()).hexdigest()
-            scores = matched.get(card_id, {}) if digest == entry.get("hash") else {}
-            return scores.get("task", 0) >= 0.50 and scores.get("intent", 0) >= 0.45
+        if request is False:
+            return False
         if not isinstance(scope, Mapping):
             compatibility_trace.append({"id": card_id, "reason": "legacy_scope", "scores": {}, "coverage": 0, "ms": 0.0})
             return True, {}
         started_check = time.perf_counter()
         request = str(request if request is not None else query).casefold()
         vector = vector if vector is not None else query_vec
-        if field_ready and profile:
-            # Use resolved recipient evidence without allowing a paraphrase to
-            # invent prerequisites or erase an explicit exclusion in the input.
-            resolved_audience = profile[1].get("audience")
-            if resolved_audience and resolved_audience.strip().casefold() == "any":
-                resolved_audience = None
-        else:
-            resolved_audience = None
         request = re.sub(r"\s+", " ", request)
         reason = "eligible"
+        unknown_constraint = False
         scores: dict[str, float] = {}
-        audience = scope.get("audience")
         required = list(scope.get("constraints") or ())
-        if isinstance(audience, str) and audience.strip().casefold() not in {"", "any"}:
-            audience = audience.strip().casefold()
-            family = r"(?:parents?|famil(?:y|ies)|guardians?|家[长長]|监护人|監護人)"
-            if re.fullmatch(family, audience):
-                # A role mentioned in the incident is not necessarily the addressee.
-                recipient = rf"(?:\b(?:to|for|email|notify|inform|tell|message|address)\s+(?:the\s+)?{family}\b|\bparent[- ]facing\b|(?:发给|發給|写给|寫給|通知|给|給|让|讓){family})"
-                negated = rf"(?:\b(?:not|never|except|without)\b[^,.;!?]{{0,30}}{family}|(?:不要|不发|不發|不是|不给|不給|并非|並非)[^，。！？]{{0,12}}{family})"
-                if re.search(negated, request):
-                    reason = "required_scope_negated"
-                elif resolved_audience and not re.fullmatch(family, resolved_audience.strip().casefold()):
-                    reason = "recipient_conflict"
-                elif not re.search(recipient, request) and not resolved_audience:
-                    reason = "recipient_unverified"
-            else:
-                recipient = r"(?:\b(?:to|for|email|notify|inform|tell|message|address)\s+(?:the\s+)?|(?:发给|發給|写给|寫給|通知|给|給))" + re.escape(audience)
-                if not re.search(recipient, request):
-                    reason = "recipient_unverified"
-                else:
-                    required.append(audience)
         for condition in scope.get("exclusions") or ():
             phrase = re.sub(r"\s+", " ", str(condition).strip().casefold())
-            if phrase and re.search(r"(?<![a-z0-9])" + re.escape(phrase) + r"(?![a-z0-9])", request):
+            if _phrase_in(phrase, request):
                 reason = "explicit_exclusion"
                 break
         if reason == "eligible":
@@ -1253,47 +1387,117 @@ def _guidance_recall(
                 phrase = re.sub(r"\s+", " ", str(condition).strip().casefold())
                 hits = list(re.finditer(r"(?<![a-z0-9])" + re.escape(phrase) + r"(?![a-z0-9])", request))
                 if not phrase or not hits:
-                    reason = "required_scope_unverified"
-                    break
+                    unknown_constraint = True
+                    continue
                 if any(re.search(r"\b(?:not|no|never|except|without)\b[^,.;!?]{0,30}$|(?:不要|不发|不是|不给|并非|除了)[^，。！？]{0,12}$", request[:hit.start()]) for hit in hits):
                     reason = "required_scope_negated"
+                    break
+        if reason == "eligible":
+            card_text = " ".join(
+                str(scope.get(field) or "") for field in (*_CONTEXT_FIELDS, "constraints")
+            ).casefold()
+            for condition in request_profile.get("constraints") or ():
+                phrase = re.sub(r"\s+", " ", str(condition).strip().casefold())
+                if phrase and not _phrase_in(phrase, request) and not _phrase_in(phrase, card_text):
+                    reason = "required_scope_unverified"
                     break
         if reason == "eligible" and vector is not None:
             entry = scopes.get(card_id)
             scope_hash = hashlib.sha256(json.dumps(dict(scope), sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+            fresh = isinstance(entry, dict) and entry.get("hash") == scope_hash
             if field_ready:
-                if isinstance(entry, dict) and entry.get("hash") == scope_hash:
+                if fresh:
                     scores.update(matched.get(card_id, {}))
-            elif isinstance(entry, dict) and entry.get("hash") == scope_hash and entry.get("model") == "gte-multilingual-base":
+                else:
+                    reason = "stale_scope"
+            elif fresh and entry.get("model") == "gte-multilingual-base":
                 for field, cached in (entry.get("vectors") or {}).items():
-                    if field not in {"task", "audience", "situation", "intent"} or not isinstance(cached, dict):
+                    if field not in _CONTEXT_FIELDS or not isinstance(cached, dict):
                         continue
                     embedding = _numeric_vector(cached.get("vector"))
                     if embedding and len(embedding) == len(vector) and all(map(math.isfinite, embedding)):
-                        score = _cosine(vector, embedding, mean_dir=mean_dir)
+                        score = _cosine(vector, embedding)
                         if math.isfinite(score):
                             scores[field] = round(float(score), 6)
-        if reason == "eligible":
-            task, intent = scores.get("task"), scores.get("intent")
-            if task is not None and intent is not None:
-                # Development pairs favor evidence from both fields over a max score
-                # that lets a topical mention (e.g. dinner) stand in for intent.
-                if not ((task >= 0.13 and intent >= 0.19) or intent >= 0.23):
-                    reason = "task_intent_unverified"
-            elif task is not None and task < 0.40:
-                task_text = str(scope.get("task") or "").strip().casefold()
-                if not task_text or task_text not in request:
-                    reason = "task_unverified"
-            elif intent is not None and intent < 0.23:
-                reason = "intent_unverified"
-            elif task is None and intent is None:
-                reason = "scope_vector_unavailable"
-        eligible = reason in {"eligible", "scope_vector_unavailable"}
-        if not eligible and card_id.startswith("month:"):
+        if reason == "eligible" and field_ready and not any(field in scores for field in _CONTEXT_FIELDS):
+            reason = "scope_vector_unavailable"
+        reported = dict(scores)
+        weights = scope_state.get("weights")
+        if reason == "eligible" and weights:
+            reported["final"] = _scope_weighted(scores, weights)
+            reported["weights"] = dict(weights)
+        eligible = reason == "eligible"
+        trace_reason = "constraint_unknown" if eligible and unknown_constraint else reason
+        if reason in {"explicit_exclusion", "required_scope_negated", "required_scope_unverified"} and str(card_id).startswith("month:"):
             rejected_monthly = True
-        compatibility_trace.append({"id": card_id, "reason": reason, "scores": scores, "coverage": len(scores),
+        field_count = sum(1 for field in _CONTEXT_FIELDS if field in scores)
+        compatibility_trace.append({"id": card_id, "reason": trace_reason, "scores": reported, "coverage": field_count,
                                     "ms": round((time.perf_counter() - started_check) * 1000, 3)})
-        return eligible, scores
+        return eligible, reported
+
+    tier_name = {"name": "monthly"}
+
+    def scope_candidates(card_id, scope):
+        """Carry prepare for this request. Calling it does not promote a card.
+
+        Admission is the weighted cutoff inside prepare. A below-gate body score
+        is no longer a separate way in, and it is no longer a way to stay out.
+        """
+        del card_id, scope
+        return False
+
+    def prepare(hits, relock=True):
+        """Stamp this tier's finals from one weight lock, then keep the cards that clear the cutoff.
+
+        Recomputing variance after the cutoff would let the rejected rows change
+        the scale the remaining cards were judged on.
+        """
+        _apply_scope_order(hits, state=scope_state, relock=relock)
+        tier = {
+            "weights": dict(scope_state.get("weights") or {}),
+            "cutoff": scope_state.get("cutoff"),
+            "admitted": len(hits),
+            "leader": scope_state.get("leader"),
+        }
+        trace.setdefault("tiers", {})[tier_name["name"]] = tier
+        if scope_state.get("weights"):
+            trace["scope_weights"] = dict(scope_state["weights"])
+        trace["scope_cutoff"] = scope_state.get("cutoff")
+        if scope_state.get("leader") is not None:
+            trace["scope_leader"] = scope_state["leader"]
+        for hit in scope_state.get("below_cutoff") or []:
+            row = hit.get("row")
+            rec = hit.get("rec")
+            if row is not None and hit.get("month"):
+                cid = f"month:{hit['month']}:{row.id}"
+            elif rec is not None:
+                cid = rec.block_id
+            else:
+                cid = ""
+            scores = hit.get("compatibility") if isinstance(hit.get("compatibility"), dict) else {}
+            compatibility_trace.append({
+                "id": cid,
+                "reason": "below_cutoff",
+                "scores": scores,
+                "coverage": sum(1 for field in _CONTEXT_FIELDS if field in scores),
+                "ms": 0.0,
+            })
+        stamped: dict[str, dict] = {}
+        for hit in hits:
+            scores = hit.get("compatibility")
+            if not isinstance(scores, dict):
+                continue
+            row = hit.get("row")
+            if row is not None and hit.get("month"):
+                stamped[f"month:{hit['month']}:{row.id}"] = scores
+            elif hit.get("rec") is not None:
+                stamped[hit["rec"].block_id] = scores
+        for entry in compatibility_trace:
+            fresh = stamped.get(entry.get("id"))
+            if fresh is not None:
+                entry["scores"] = fresh
+
+    scope_candidates.prepare = prepare
     if embed_enabled(staging) and query:
         started = time.perf_counter()
         try:
@@ -1329,7 +1533,7 @@ def _guidance_recall(
                                     continue
                                 if meta.get("dim") and len(vector) != meta["dim"]:
                                     continue
-                                unit = _unit_residual(vector, mean_dir)
+                                unit = _unit_plain(vector)
                                 if unit:
                                     ids, rows = columns.setdefault(field, ([], []))
                                     if not rows or len(rows[0]) == len(unit):
@@ -1427,6 +1631,9 @@ def _guidance_recall(
     if profile:
         started = time.perf_counter()
         rewrite, scope = profile
+        if isinstance(scope, dict):
+            request_profile.clear()
+            request_profile.update(scope)
         fields = {"rewrite": rewrite} if mode == "rewrite" else {
             f: scope[f] for f in _CONTEXT_FIELDS if scope[f] and scope[f].casefold() != "any"
         }
@@ -1460,7 +1667,7 @@ def _guidance_recall(
                     if field not in matrices:
                         continue
                     ids, matrix = matrices[field]
-                    unit = _unit_residual(vec, mean_dir)
+                    unit = _unit_plain(vec)
                     if unit and len(unit) == matrix.shape[1]:
                         for cid, score in zip(ids, matrix @ unit):
                             matched.setdefault(cid, {})[field] = round(float(score), 6)
@@ -1483,7 +1690,7 @@ def _guidance_recall(
         mean_resolved=cache is not None,
         stored_centroids=stored_centroids,
         compatibility_check=compatibility_check,
-        **({"scope_candidates": lambda cid, scope: compatibility_check(cid, scope, False)} if field_ready else {}),
+        **({"scope_candidates": scope_candidates} if field_ready else {}),
     )
     stages["monthly"] = round((time.perf_counter() - started) * 1000, 3)
     if hits:
@@ -1495,11 +1702,11 @@ def _guidance_recall(
             "rank": h["rank"], "threshold": _GUIDANCE_COS_GATE,
         } for h in hits])
         return format_guidance_hits(hits)
-    if rejected_monthly:
-        trace["reason"] = "monthly_compatibility_rejected"
-        return f"## Memory / recall  channel=miss  q={query}\n"
+    if not field_ready and not trace.get("fallback_reason"):
+        trace["fallback_reason"] = cache_trace.get("profile") or "structured_unavailable"
     started = time.perf_counter()
     if query_vec is not None:
+        tier_name["name"] = "daily"
         result = _daily_dp_from_vectors(
             query,
             k=k,
@@ -1510,10 +1717,17 @@ def _guidance_recall(
             stored_centroids=stored_centroids,
             trace=trace,
             compatibility_check=compatibility_check,
-            **({"scope_candidates": lambda cid, scope: compatibility_check(cid, scope, False)} if field_ready else {}),
+            **({"scope_candidates": scope_candidates} if field_ready else {}),
         )
         stages["daily"] = round((time.perf_counter() - started) * 1000, 3)
+        if "channel=miss" not in result:
+            return result
+        if rejected_monthly:
+            trace["reason"] = "monthly_compatibility_rejected"
         return result
+    if rejected_monthly:
+        trace["reason"] = "monthly_compatibility_rejected"
+        return f"## Memory / recall  channel=miss  q={query}\n"
     allowed = {"decision", "procedure"}
     fts = search_lexical(query, k=k, staging=staging)
     scored: list[tuple[BlockRecord, float]] = []

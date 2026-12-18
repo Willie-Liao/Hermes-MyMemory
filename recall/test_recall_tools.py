@@ -889,16 +889,18 @@ def test_guidance_mode_monthly_preference_before_procedure(staging, monkeypatch)
         assert not allowed
         return []
 
-    def no_daily(*args, **kwargs):
-        """Fail if daily fallback can undo the monthly scope veto."""
-        pytest.fail("daily fallback after monthly rejection")
+    def daily_after_rejection(*_args, **kwargs):
+        """A monthly contradiction is one tier. Daily cards still get the same admission."""
+        trace_in = kwargs.get("trace") or {}
+        trace_in.update(outcome="hit", reason="daily_dp", selected=[{"id": "mem-daily"}])
+        return "## Memory / recall  channel=daily_dp\n- mem-daily"
 
     monkeypatch.setattr("monthly_actions.rank_monthly_guidance", rejected_shortlist)
-    monkeypatch.setattr("recall.tools._daily_dp_from_vectors", no_daily)
+    monkeypatch.setattr("recall.tools._daily_dp_from_vectors", daily_after_rejection)
     trace = {}
-    recall_memory("writing weekly review summaries", staging=staging, mode="guidance", _trace=trace)
-    assert trace["reason"] == "monthly_compatibility_rejected"
-    assert trace["selected"] == []
+    text = recall_memory("writing weekly review summaries", staging=staging, mode="guidance", _trace=trace)
+    assert "channel=daily_dp" in text
+    assert trace["reason"] == "daily_dp"
 
 
 def test_guidance_mode_daily_dp_fallback_skips_events(staging):
@@ -1958,7 +1960,10 @@ def test_daily_guidance_keeps_card_when_only_the_event_clears_the_floor(tmp_path
 
 
 def test_daily_guidance_without_a_vector_stays_on_keywords(tmp_path, monkeypatch):
-    """A cold cache keeps legacy recall working but cannot bypass known restrictions."""
+    """A cold cache keeps legacy recall working, and an exclusion still blocks a card.
+
+    A free-text audience no longer has to appear verbatim after "for" or "给".
+    """
     mid = "mem-2026-08-06-decision-000000000031"
     _dp_card(tmp_path, mid, "decision")
     seen: list[str] = []
@@ -1985,8 +1990,8 @@ def test_daily_guidance_without_a_vector_stays_on_keywords(tmp_path, monkeypatch
                extra="compatibility: {audience: Grade 6 teachers, constraints: [], exclusions: [external recipients]}\n"),
         encoding="utf-8",
     )
-    assert "channel=miss" in recall_memory("Draft this for parents", staging=tmp_path, mode="guidance")
-    assert "channel=miss" in recall_memory("Not for Grade 6 teachers", staging=tmp_path, mode="guidance")
+    assert mid in recall_memory("Draft this for parents", staging=tmp_path, mode="guidance")
+    assert mid in recall_memory("Not for Grade 6 teachers", staging=tmp_path, mode="guidance")
     assert "channel=miss" in recall_memory("Draft for Grade 6 teachers and external recipients", staging=tmp_path, mode="guidance")
     assert mid in recall_memory("Draft for Grade 6 teachers", staging=tmp_path, mode="guidance")
 
@@ -1998,6 +2003,307 @@ def test_daily_guidance_full_miss(tmp_path, monkeypatch):
     _guidance_rows(monkeypatch, [])
     text = recall_memory("nothing here", staging=tmp_path, mode="guidance")
     assert "channel=miss" in text
+
+
+def test_scope_admit_cutoff_keeps_a_full_profile_and_drops_a_sparse_one():
+    """The frozen cutoff is the gap between a usable profile and a sparse or weak one.
+
+    It was chosen on these rows, not on the nine WeChat tasks. A singleton uses
+    the same number: one strong card still has to clear it.
+    """
+    from monthly_actions import _SCOPE_ADMIT
+    from recall.tools import _scope_weighted
+
+    weights = {"task": 0.25, "audience": 0.25, "situation": 0.25, "intent": 0.25}
+    full = {"task": 0.8, "audience": 0.8, "situation": 0.8, "intent": 0.8}
+    three = {"task": 0.75, "audience": 0.75, "situation": 0.75, "intent": 0.0}
+    sparse = {"task": 0.8, "intent": 0.8}
+    weak = {"task": 0.3, "audience": 0.3, "situation": 0.3, "intent": 0.3}
+    assert _scope_weighted(full, weights) >= _SCOPE_ADMIT
+    assert _scope_weighted(three, weights) >= _SCOPE_ADMIT
+    assert _scope_weighted(sparse, weights) < _SCOPE_ADMIT
+    assert _scope_weighted(weak, weights) < _SCOPE_ADMIT
+    assert _SCOPE_ADMIT == 0.45
+
+
+def test_scope_variance_weights_follow_the_spread():
+    """A flat scope must not outvote the one column that actually separates the cards.
+
+    Equal weights are the fallback when the candidate set sits together on every
+    field. A missing field counts as 0 so it cannot invent spread.
+    """
+    from recall.tools import _scope_variance_weights
+
+    spread = _scope_variance_weights(
+        [
+            {"task": 0.5, "audience": 0.2, "situation": 0.2, "intent": 0.2},
+            {"task": 0.5, "audience": 0.2, "situation": 0.2, "intent": 0.8},
+            {"task": 0.5, "audience": 0.2, "situation": 0.2},
+        ]
+    )
+    assert spread["intent"] > 0.99
+    assert spread["task"] < 0.01
+    assert spread["audience"] < 0.01
+    assert spread["situation"] < 0.01
+    flat = _scope_variance_weights(
+        [
+            {"task": 0.4, "audience": 0.4, "situation": 0.4, "intent": 0.4},
+            {"task": 0.4, "audience": 0.4, "situation": 0.4, "intent": 0.4},
+        ]
+    )
+    assert flat == {"task": 0.25, "audience": 0.25, "situation": 0.25, "intent": 0.25}
+
+
+def test_guidance_scope_cosine_reads_the_cache_without_the_cone(tmp_path, monkeypatch):
+    """A cached scope row is plain cosine, including when that cosine is under the old 0.13 floor.
+
+    Residualizing against the cone drops a query that lies on the cone, so the
+    card never gets a score. The card text must not be encoded again at search.
+    """
+    import hashlib
+    import json
+
+    from recall.embed import _cosine
+    from recall.ids import BlockIndex
+    import recall.tools as recall_tools
+    from recall.tools import _guidance_recall
+
+    recall_tools._CONTEXT_SNAPSHOT = None
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    cache_root = tmp_path / "embeddings"
+    cache_root.mkdir()
+    card_id = "month:2026-09:card"
+    card_scope = {
+        "task": "CACHED CARD TASK",
+        "audience": "妈妈",
+        "situation": None,
+        "intent": "remind",
+        "constraints": [],
+        "exclusions": [],
+    }
+    digest = hashlib.sha256(json.dumps(card_scope, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+    meta = {
+        "dim": 2,
+        "compatibility": {
+            card_id: {
+                "hash": digest,
+                "model": "gte-multilingual-base",
+                "vectors": {"task": {"vector": [1.0, 20.0]}, "intent": {"vector": [1.0, 20.0]}},
+            }
+        },
+    }
+    encoded: list[str] = []
+
+    def _encode(texts):
+        encoded.extend(texts)
+        return [[1.0, 0.0] for _text in texts]
+
+    monkeypatch.setenv("MYMEMORY_EMBED_FORCE", "1")
+    monkeypatch.setattr("recall.embed_cache._cache_root", lambda: cache_root)
+    monkeypatch.setattr("recall.embed_cache.load_cache", lambda: {})
+    monkeypatch.setattr("recall.embed_cache._load_meta", lambda: meta)
+    monkeypatch.setattr("recall.embed_cache.mean_direction", lambda cache=None, meta=None: [1.0, 0.0])
+    monkeypatch.setattr("recall.embed._encode_texts", _encode)
+    monkeypatch.setattr("worker_llm._guidance_mode", lambda: "structured")
+    monkeypatch.setattr("worker_llm._plugin_worker_runtime", lambda *_a, **_k: {"model": "glm-test"})
+    monkeypatch.setattr("recall.tools._daily_dp_from_vectors", lambda *_a, **_k: "miss\n")
+
+    def _oneshot(*_a, **_k):
+        return {
+            "failed": False,
+            "model": "glm-test",
+            "api_calls": 1,
+            "tool_args": {
+                "rewrite": "send the note",
+                "compatibility": {
+                    "task": "send the note",
+                    "audience": "妈妈",
+                    "situation": None,
+                    "intent": "remind",
+                    "constraints": [],
+                    "exclusions": [],
+                },
+            },
+        }
+
+    monkeypatch.setattr("worker_llm.run_worker_llm_oneshot", _oneshot)
+    captured: dict = {}
+
+    def _rank(*_a, compatibility_check=None, **_k):
+        eligible, scores = compatibility_check(card_id, card_scope, "send the note please", [1.0, 0.0])
+        captured["eligible"] = eligible
+        captured["scores"] = scores
+        return []
+
+    monkeypatch.setattr("monthly_actions.rank_monthly_guidance", _rank)
+    trace: dict = {"session_id": "scope-cosine"}
+    _guidance_recall(
+        "send the note please",
+        staging=staging,
+        store=BlockIndex(staging),
+        k=4,
+        trace=trace,
+    )
+    expected = round(_cosine([1.0, 0.0], [1.0, 20.0]), 6)
+    assert captured["eligible"] is True
+    assert captured["scores"]["task"] == expected
+    assert expected < 0.13
+    assert "CACHED CARD TASK" not in encoded
+    assert trace["compatibility"][0]["reason"] == "eligible"
+    assert trace["compatibility"][0]["scores"]["task"] == expected
+
+
+def test_constraint_paraphrase_stays_eligible_and_a_conflict_rejects(tmp_path, monkeypatch):
+    """A card constraint the message paraphrases is unknown. An exclusion or a missed prerequisite rejects.
+
+    The literal phrase used to be the pass test, so a parent message never
+    reached the scope cosine. A direct contradiction still has to lose.
+    """
+    from recall.ids import BlockIndex
+    from recall.tools import _guidance_recall
+
+    monkeypatch.setenv("MYMEMORY_EMBED_FORCE", "1")
+    monkeypatch.setattr("recall.embed_cache.load_cache", lambda: {})
+    monkeypatch.setattr("recall.embed_cache._load_meta", lambda: {"compatibility": {}})
+    monkeypatch.setattr("recall.embed_cache.mean_direction", lambda cache=None, meta=None: None)
+    monkeypatch.setattr("recall.embed._encode_texts", lambda texts: [[1.0, 0.0] for _text in texts])
+    monkeypatch.setattr("worker_llm._guidance_mode", lambda: "structured")
+    monkeypatch.setattr("worker_llm._plugin_worker_runtime", lambda *_a, **_k: {"model": "glm-test"})
+    monkeypatch.setattr("recall.tools._daily_dp_from_vectors", lambda *_a, **_k: "## Memory / recall  channel=miss\n")
+
+    def _oneshot(*_a, **_k):
+        return {"failed": False, "model": "glm-test", "api_calls": 1, "tool_args": {
+            "rewrite": "remind the parent",
+            "compatibility": {
+                "task": "remind the parent", "audience": "妈妈", "situation": None, "intent": "ask",
+                "constraints": ["gym is full"], "exclusions": [],
+            },
+        }}
+
+    monkeypatch.setattr("worker_llm.run_worker_llm_oneshot", _oneshot)
+    captured: dict = {}
+
+    def _rank(*_a, compatibility_check=None, **_k):
+        captured["paraphrase"] = compatibility_check("month:2026-09:para", {
+            "task": "gym is full so tell the parent", "audience": None, "situation": None,
+            "intent": None, "constraints": ["upload tonight"], "exclusions": [],
+        }, "please remind the parent", None)
+        captured["exclusion"] = compatibility_check("month:2026-09:ex", {
+            "task": "gym is full", "audience": None, "situation": None, "intent": None,
+            "constraints": [], "exclusions": ["parent"],
+        }, "please remind the parent", None)
+        captured["prerequisite"] = compatibility_check("month:2026-09:pre", {
+            "task": "unrelated card", "audience": None, "situation": None, "intent": None,
+            "constraints": [], "exclusions": [],
+        }, "please remind the parent", None)
+        return []
+
+    monkeypatch.setattr("monthly_actions.rank_monthly_guidance", _rank)
+    trace: dict = {"session_id": "constraint-scope"}
+    _guidance_recall("please remind the parent", staging=tmp_path, store=BlockIndex(tmp_path), k=4, trace=trace)
+    reasons = {entry["id"]: entry["reason"] for entry in trace["compatibility"]}
+    assert captured["paraphrase"][0] is True
+    assert reasons["month:2026-09:para"] == "constraint_unknown"
+    assert captured["exclusion"][0] is False
+    assert reasons["month:2026-09:ex"] == "explicit_exclusion"
+    assert captured["prerequisite"][0] is False
+    assert reasons["month:2026-09:pre"] == "required_scope_unverified"
+
+
+def test_monthly_hit_skips_daily_and_a_double_miss_stays_a_miss(tmp_path, monkeypatch):
+    """One qualifying monthly card stops the search. Two empty tiers stay a miss.
+
+    A monthly rejection used to return before daily cards were scored. That
+    skip remains only when the monthly tier already has a card to show.
+    """
+    import sys
+
+    from recall.tools import recall_memory
+
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "monthly"))
+    import monthly_actions
+
+    monkeypatch.setenv("MYMEMORY_EMBED_FORCE", "1")
+    monkeypatch.setattr("recall.embed._encode_texts", lambda texts: [[1.0, 0.0] for _text in texts])
+    monkeypatch.setattr("recall.embed_cache.load_cache", lambda: {})
+    monkeypatch.setattr("recall.embed_cache._load_meta", lambda: {})
+    monkeypatch.setattr("recall.embed_cache.mean_direction", lambda cache=None, meta=None: None)
+    calls = {"daily": 0}
+
+    def monthly_hit(*_a, **_k):
+        return [{"kind": "decision", "via": "context", "sim": 0.4, "s_trig": 0.4, "s_view": 0.4, "s_use": 0.0,
+                 "rank": 0.4, "compatibility": {}, "row": type("Row", (), {"id": "mem-month", "context": "parent note",
+                 "text": "soften the note", "exceptions": ""})()}]
+
+    def daily(*_a, **_k):
+        calls["daily"] += 1
+        return "## Memory / recall  channel=daily_dp\n"
+
+    monkeypatch.setattr(monthly_actions, "rank_monthly_guidance", monthly_hit)
+    monkeypatch.setattr("recall.tools._daily_dp_from_vectors", daily)
+    monkeypatch.setattr(monthly_actions, "format_guidance_hits", lambda hits: "## Memory / recall  channel=monthly_guidance\n")
+    text = recall_memory("remind the parent", staging=tmp_path, mode="guidance")
+    assert "channel=monthly_guidance" in text
+    assert calls["daily"] == 0
+
+    def monthly_reject(*_a, compatibility_check=None, **_k):
+        compatibility_check("month:2026-09:no", {"exclusions": ["parent"]})
+        return []
+
+    def daily_miss(*_a, **_k):
+        calls["daily"] += 1
+        return "## Memory / recall  channel=miss  q=remind the parent\n"
+
+    monkeypatch.setattr(monthly_actions, "rank_monthly_guidance", monthly_reject)
+    monkeypatch.setattr("recall.tools._daily_dp_from_vectors", daily_miss)
+    trace: dict = {}
+    text = recall_memory("remind the parent", staging=tmp_path, mode="guidance", _trace=trace)
+    assert "channel=miss" in text
+    assert calls["daily"] == 1
+    assert trace["reason"] == "monthly_compatibility_rejected"
+
+
+def test_daily_scope_admission_orders_the_stronger_body_first(monkeypatch):
+    """Daily uses the same cutoff, then the stronger body, including a card under the old 0.39 gate.
+
+    A high body score on a rejected scope must not re-enter through the daily gate.
+    """
+    from types import SimpleNamespace
+
+    from recall.tools import _apply_scope_order, _daily_dp_from_vectors
+
+    low = SimpleNamespace(
+        item_type="decision", block_id="low-body", day="2026-09-01", body="low body",
+        parsed={"importance": 1, "compatibility": {}},
+    )
+    high = SimpleNamespace(
+        item_type="decision", block_id="high-body", day="2026-09-01", body="high body",
+        parsed={"importance": 9, "compatibility": {}},
+    )
+    rejected = SimpleNamespace(
+        item_type="decision", block_id="rejected-body", day="2026-09-01", body="rejected body",
+        parsed={"importance": 10, "compatibility": {}},
+    )
+    store = SimpleNamespace(records=[low, high, rejected])
+    monkeypatch.setattr("recall.tools.linked_event_scores", lambda *_a, **_k: {})
+
+    def check(card_id, _scope):
+        if card_id == "rejected-body":
+            return False, {}
+        return True, {"task": 0.8, "audience": 0.8, "situation": 0.8, "intent": 0.8}
+
+    def prepare(hits, relock=True):
+        _apply_scope_order(hits, state={}, relock=relock)
+
+    prepare.prepare = prepare
+    trace: dict = {"selected": []}
+    text = _daily_dp_from_vectors(
+        "remind the parent", k=4, store=store, query_vec=[1.0, 0.0], cache={}, trace=trace,
+        compatibility_check=check, scope_candidates=prepare,
+    )
+    assert text.index("high-body") < text.index("low-body")
+    assert "rejected-body" not in text
 
 
 def test_recall_credits_every_hit_and_partial_neighbors(tmp_path, monkeypatch):

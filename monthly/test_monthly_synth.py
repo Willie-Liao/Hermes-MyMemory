@@ -1647,6 +1647,62 @@ def test_guidance_share_is_six_when_both_kinds_are_plentiful(tmp_path, monkeypat
     assert wanted in {h["row"].id for h in automatic}
 
 
+def test_scope_admission_keeps_a_low_body_card_and_ranks_qualifiers_by_body(tmp_path, monkeypatch):
+    """A situation match outside the old body shortlist stays in, and body rank orders the ones that qualify.
+
+    The body gate and the top-eight cut used to hide that card. A rejected card
+    must not come back on a high body score, and a lower scope score must not
+    lose to a weaker outcome once both have qualified.
+    """
+    from monthly_actions import rank_monthly_guidance
+    from recall.tools import _apply_scope_order
+
+    loud = [_key_decision(i, cosine=0.99) for i in range(9)]
+    quiet = _key_decision(20, cosine=0.20)
+    blocked = _key_decision(21, cosine=0.99)
+    _write_ranked_month(tmp_path, monkeypatch, [*loud, quiet, blocked])
+
+    def check(identity, *_args):
+        if str(identity).endswith(blocked[0].id):
+            return False, {}
+        if str(identity).endswith(quiet[0].id):
+            return True, {"task": 0.9, "audience": 0.9, "situation": 0.9, "intent": 0.9}
+        return True, {"task": 0.2, "audience": 0.2, "situation": 0.2, "intent": 0.2}
+
+    def prepare(hits, relock=True):
+        _apply_scope_order(hits, state={}, relock=relock)
+
+    prepare.prepare = prepare
+    hits = rank_monthly_guidance(
+        "zzzz guidance probe",
+        staging=tmp_path,
+        limit=4,
+        compatibility_check=check,
+        scope_candidates=prepare,
+    )
+    ids = [hit["row"].id for hit in hits]
+    assert ids == [quiet[0].id]
+    assert blocked[0].id not in ids
+
+    close_low = _key_decision(3, cosine=0.90)
+    close_high = _key_decision(4, cosine=0.99)
+    _write_ranked_month(tmp_path, monkeypatch, [close_low, close_high])
+
+    def close_check(identity, *_args):
+        if str(identity).endswith(close_low[0].id):
+            return True, {"task": 0.9, "audience": 0.9, "situation": 0.9, "intent": 0.9}
+        return True, {"task": 0.5, "audience": 0.5, "situation": 0.5, "intent": 0.5}
+
+    hits = rank_monthly_guidance(
+        "zzzz guidance probe",
+        staging=tmp_path,
+        limit=4,
+        compatibility_check=close_check,
+        scope_candidates=prepare,
+    )
+    assert [hit["row"].id for hit in hits][0] == close_high[0].id
+
+
 def test_guidance_spills_unused_procedure_slots_to_decisions(tmp_path, monkeypatch):
     from monthly_actions import rank_monthly_guidance
 

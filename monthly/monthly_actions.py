@@ -48,6 +48,10 @@ _GUIDANCE_EVENT_CAP = 5
 # daily fallback has its own constant.
 _GUIDANCE_COS_GATE = 0.31
 _GUIDANCE_COS_GATE_DAILY = 0.39
+# Provisional weighted-scope admission bar. A synthetic labeled set puts every
+# full profile above it and every sparse or all-weak profile below it. It is
+# not fit on the nine WeChat tasks. A held-out memory sample can replace it.
+_SCOPE_ADMIT = 0.45
 _ACK_RE = re.compile(
     r"^(?:(?:哈|嗯|好|行|谢)+|可以|收到|了解|明白|ok|okay|thanks|thank you|got it|lol)"
     r"[!！.。,，~～…\s]*$",
@@ -403,6 +407,9 @@ def rank_monthly_guidance(
 ) -> list[dict[str, Any]]:
     """Keep weak or inapplicable monthly guidance out of prefetch without changing offline probes.
 
+    When scope preparation is supplied, cached scope scores admit the card before
+    the body gate. Body rank then orders only the cards that qualified, so an
+    outcome that resembles the message cannot rescue a different situation.
     Prefetch can supply a resolved empty mean so a cold cache is not read again.
 
     Decisions that merely pass the gate must not fill the block and hide a procedure
@@ -628,6 +635,7 @@ def rank_monthly_guidance(
         return cards, importance
 
     passed: list[dict[str, Any]] = []
+    scored_all: list[dict[str, Any]] = []
     below: dict[str, list[dict[str, Any]]] = {"decision": [], "procedure": []}
     all_sims: list[float] = []
     def _channels(
@@ -669,6 +677,7 @@ def rank_monthly_guidance(
             return "event"
         return "index"
 
+    deferred_scope = bool(scope_candidates is not None and getattr(scope_candidates, "prepare", None))
     for (kind, payload, row, text, view_text), cand_vec, view_vec in zip(
         pending, vectors, view_vectors
     ):
@@ -744,8 +753,13 @@ def rank_monthly_guidance(
             # are where the weight shows up. A fourth hit does not add more.
             capped = min(int(keyword_n), 3)
             hit["rank"] = sim + 0.12 * (capped / 3.0) ** 2
-        if sim < _GUIDANCE_COS_GATE and scope_candidates is not None and scope_candidates(
-            f"month:{payload.key}:{row.id}", getattr(row, "compatibility", None)
+        if (
+            not deferred_scope
+            and sim < _GUIDANCE_COS_GATE
+            and scope_candidates is not None
+            and scope_candidates(
+                f"month:{payload.key}:{row.id}", getattr(row, "compatibility", None)
+            )
         ):
             hit["via"] = "compatibility"
             hit["rank"] += 0.8 * (_GUIDANCE_COS_GATE - sim)
@@ -754,6 +768,7 @@ def rank_monthly_guidance(
             passed.append(hit)
         else:
             below[kind].append(hit)
+        scored_all.append(hit)
 
     def _rescore(qtext: str, qvec: list[float] | None) -> list[tuple]:
         evt: dict[str, float] = {}
@@ -821,7 +836,24 @@ def rank_monthly_guidance(
                 entropy -= prob * math.log(prob, 2)
         return entropy
 
-    if not passed and history and len(q) <= _PILE_SHORT_CHARS:
+    if deferred_scope and compatibility_check is not None:
+        # Scope admission sees every active card. The body gate and the top-eight
+        # shortlist both drop a situation match whose outcome text looks different.
+        eligible_hits: list[dict[str, Any]] = []
+        for hit in scored_all:
+            row = hit["row"]
+            eligible, scores = compatibility_check(
+                f"month:{hit['month']}:{row.id}", getattr(row, "compatibility", None), q, resolved_query
+            )
+            if not eligible:
+                continue
+            hit["compatibility"] = scores
+            eligible_hits.append(hit)
+        scope_candidates.prepare(eligible_hits)
+        passed = eligible_hits
+        below["decision"] = []
+        below["procedure"] = []
+    elif not passed and history and len(q) <= _PILE_SHORT_CHARS:
         pile = [q]
         last_ts = float(now if now is not None else time.time())
         h_prev = _entropy(all_sims)
@@ -867,12 +899,13 @@ def rank_monthly_guidance(
         return []
 
     def _tie(hit: dict[str, Any]) -> tuple:
-        """Use compatibility only within the existing rank bucket before replay calibration."""
+        """Order a scope-admitted cluster by body rank, and keep the field sum only for the older filter.
+
+        A weighted scope score already decided admission. Using it again as a
+        sort key let a weaker outcome pass the card whose body was the closer fix.
+        """
         bucket = -math.floor((hit["rank"] / _GUIDANCE_TIE_EPS) + 1e-9)
-        compatibility = sum(max(score, 0.0) for score in (hit.get("compatibility") or {}).values())
-        return (
-            bucket,
-            -compatibility,
+        tail = (
             -hit["s_trig"],
             -hit["overlap"],
             -len(getattr(hit["row"], "evidence", ()) or ()),
@@ -880,21 +913,36 @@ def rank_monthly_guidance(
             -hit["_mon"],
             hit["row"].id,
         )
+        if deferred_scope:
+            return (bucket, *tail)
+        scores = hit.get("compatibility") or {}
+        compatibility = 0.0
+        if isinstance(scores, Mapping):
+            for key, score in scores.items():
+                if key == "final" or isinstance(score, bool) or not isinstance(score, (int, float)):
+                    continue
+                compatibility += max(float(score), 0.0)
+        return (bucket, -compatibility, *tail)
 
     def _procedure_order(hit: dict[str, Any]) -> tuple:
         """Let a 0.053 keyword add pass a 0.05 cosine lead.
 
         The shared 0.01 rank bucket ties 0.853 with 0.850, then raw cosine
-        undoes the second hit. Decisions stay on that bucket.
+        undoes the second hit. Decisions stay on that bucket. Scope admission
+        does not add another key in front of the body rank.
         """
-        bucket, compatibility, *rest = _tie(hit)
+        key = _tie(hit)
+        if deferred_scope:
+            bucket, *rest = key
+            return (bucket, -float(hit["rank"]), *rest)
+        bucket, compatibility, *rest = key
         return (bucket, compatibility, -float(hit["rank"]), *rest)
 
     prefs = sorted((h for h in passed if h["kind"] == "decision"), key=_tie)
     procs = sorted((h for h in passed if h["kind"] == "procedure"), key=_procedure_order)
     below["decision"].sort(key=_tie)
     below["procedure"].sort(key=_procedure_order)
-    if compatibility_check is not None:
+    if compatibility_check is not None and not deferred_scope:
         for candidates, order in ((prefs, _tie), (procs, _procedure_order)):
             admitted = []
             for hit in candidates[:8]:
