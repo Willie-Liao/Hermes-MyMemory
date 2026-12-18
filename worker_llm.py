@@ -253,11 +253,36 @@ def _worker_llm_lane(plugin: str, purpose: str) -> str | None:
     return None
 
 
-def _plugin_worker_runtime(plugin: str, purpose: str = "") -> dict[str, str]:
-    """Resolve worker model from chat ``model:``, then optional plugin/lane overlay.
+def _guidance_mode() -> str:
+    """Leave the fill off unless config explicitly asks for structured or rewrite.
 
-    Background digest/weekly/monthly must follow the user's chat model unless
-    config declares a lane. Returning {} used to make oneshot resurrect MiMo.
+    The switch used to live in ``.env``. A recreated env file dropped it and the
+    fill silently went back to plain search. Only those two spellings enable a
+    model call; anything else, including a missing block, stays plain.
+    """
+    path = _hermes_home() / "config.yaml"
+    try:
+        import yaml
+
+        raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    except Exception:
+        return ""
+    if not isinstance(raw, dict):
+        return ""
+    plugins = raw.get("plugins")
+    entries = plugins.get("entries") if isinstance(plugins, dict) else None
+    mine = entries.get("MyMemory") if isinstance(entries, dict) else None
+    block = mine.get("guidance") if isinstance(mine, dict) else None
+    mode = str(block.get("mode") or "").strip() if isinstance(block, dict) else ""
+    return mode if mode in {"structured", "rewrite"} else ""
+
+
+def _plugin_worker_runtime(plugin: str, purpose: str = "") -> dict[str, str]:
+    """Keep a lane on the chat model unless its own config block names another.
+
+    An unmapped guidance block left the fill on the chat model, or on a
+    hardcoded id, so the model written in config never reached the request.
+    Returning {} used to make oneshot resurrect MiMo.
     """
     name = str(plugin or "").strip()
     if not name:
@@ -285,6 +310,7 @@ def _plugin_worker_runtime(plugin: str, purpose: str = "") -> dict[str, str]:
             "memory-weekly": "weekly",
             "memory-retention": "retention",
             "memory-monthly": "monthly",
+            "memory-guidance": "guidance",
         }.get(name)
         my_memory = table.get("MyMemory")
         if nested_key and isinstance(my_memory, dict):

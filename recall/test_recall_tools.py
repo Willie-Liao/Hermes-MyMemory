@@ -821,9 +821,13 @@ def test_guidance_mode_monthly_preference_before_procedure(staging, monkeypatch)
     assert reads == [1]
     assert encodes == [["writing weekly review summaries"]]
 
-    monkeypatch.setenv("MYMEMORY_CONTEXTUAL_GUIDANCE", "structured")
     monkeypatch.setenv("MYMEMORY_EMBED_FORCE", "1")
     monkeypatch.setenv("HERMES_HOME", str(staging.parent))
+    (staging.parent / "config.yaml").write_text(
+        "plugins:\n  entries:\n    MyMemory:\n      guidance:\n"
+        "        mode: structured\n        model: glm-test\n",
+        encoding="utf-8",
+    )
     from recall.tools import _guidance_recall
 
     store = BlockIndex(staging)
@@ -838,13 +842,15 @@ def test_guidance_mode_monthly_preference_before_procedure(staging, monkeypatch)
     # A repeat only reuses the interpretation when the same session and actual
     # history match; a different session must generate its own profile.
     calls = []
-    from recall.tools import _CONTEXT_MODEL
+    from worker_llm import _plugin_worker_runtime
+
+    assert _plugin_worker_runtime("memory-guidance", "request_scope")["model"] == "glm-test"
 
     def infer(prompt, **options):
         """Exercise the cache contract without sending test text to a provider."""
-        assert options["required_model"] == _CONTEXT_MODEL
+        assert "required_model" not in options
         calls.append(prompt)
-        return {"served_model": _CONTEXT_MODEL, "tool_args": {
+        return {"failed": False, "model": "glm-test", "tool_args": {
             "rewrite": "writing weekly review summaries", "compatibility": {
                 "task": "review summaries", "intent": "concise summary", "audience": None,
                 "situation": None, "constraints": [], "exclusions": [],
@@ -873,7 +879,7 @@ def test_guidance_mode_monthly_preference_before_procedure(staging, monkeypatch)
     assert trace["contextual_cache"]["snapshot"] == "build"
     assert trace["contextual_cache"]["raw_vector"] == "hit"
     assert reads == [1, 1, 1]
-    monkeypatch.delenv("MYMEMORY_CONTEXTUAL_GUIDANCE")
+    (staging.parent / "config.yaml").write_text("plugins:\n  entries:\n    MyMemory: {}\n", encoding="utf-8")
     miss = recall_memory("unrelated weather chat", staging=staging, mode="guidance")
     assert "channel=miss" in miss
 

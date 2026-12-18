@@ -2147,8 +2147,10 @@ def main(argv: list[str] | None = None) -> None:
 
         if os.environ.get("MYMEMORY_ISOLATED_REPLAY") != "1":
             raise SystemExit("Refusing to run a live replay without an isolated replay home")
+        from worker_llm import _guidance_mode
+
         staging = _home() / "memories" / "staging"
-        mode = os.environ.get("MYMEMORY_CONTEXTUAL_GUIDANCE", "baseline")
+        mode = _guidance_mode() or "baseline"
         # Keep the frozen index shared when isolating recall stage costs from
         # prefetch's unrelated index construction. Full-path runs can opt out.
         index_cache = BlockIndex(staging) if os.environ.get("MYMEMORY_REPLAY_INDEX") == "resident" else None

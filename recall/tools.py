@@ -71,7 +71,6 @@ _CONTEXT_PROFILES: OrderedDict = OrderedDict()
 _CONTEXT_PENDING: dict = {}
 _CONTEXT_WORKERS = ThreadPoolExecutor(max_workers=2, thread_name_prefix="recall-context")
 _CONTEXT_FIELDS = ("task", "audience", "situation", "intent")
-_CONTEXT_MODEL = "deepseek/deepseek-v4.1-flash-1214-zdr"
 _CONTEXT_TTL = 300
 _CONTEXT_LIMIT = 256
 
@@ -1099,7 +1098,12 @@ def _guidance_recall(
         r"^(?:请|帮我)?(?:把这|把那|这个|那个|再改|再写|重写|改成|删掉|不要|简单点|简短|再短|换个|"
         r"rewrite\b|make (?:it|this)\b|remove (?:it|that|this)\b|shorter\b)", re.I
     )
-    mode = os.environ.get("MYMEMORY_CONTEXTUAL_GUIDANCE", "")
+    from worker_llm import _guidance_mode, _plugin_worker_runtime
+
+    mode = _guidance_mode()
+    fill_model = ""
+    if mode:
+        fill_model = str(_plugin_worker_runtime("memory-guidance", "request_scope").get("model") or "").strip()
     enabled = mode in {"structured", "rewrite"} and embed_enabled(staging)
     cache_trace = trace.setdefault("contextual_cache", {}) if enabled else {}
     session = str(trace.get("session_id") or "")
@@ -1116,7 +1120,7 @@ def _guidance_recall(
         context = [line.strip()[:1000] for stamp, line in history[:_PILE_MAX_TURNS]
                    if time.time() - stamp <= _PILE_GAP_S and line.strip() != query
                    and not _ACK_RE.fullmatch(line.strip())][:3]
-        profile_key = (*home_key, _CONTEXT_MODEL, "v1", hashlib.sha256(
+        profile_key = (*home_key, fill_model, "v1", hashlib.sha256(
             json.dumps([query, context], ensure_ascii=False).encode()).hexdigest())
         with _CONTEXT_LOCK:
             cached = _CONTEXT_PROFILES.get(profile_key)
@@ -1155,7 +1159,6 @@ def _guidance_recall(
                                        "Audience means actual recipient; keep negation. Do not invent restrictions."),
                         force_tool_name="describe_request", tool_schema={"parameters": params},
                         max_tokens=450, timeout_s=context_budget + 0.25, max_retries=0, teach_schema=False,
-                        required_model=_CONTEXT_MODEL,
                     )
                     _CONTEXT_PENDING[profile_key] = pending
                 cache_trace["profile"] = "miss" if pending else "busy"
@@ -1384,10 +1387,11 @@ def _guidance_recall(
             # By now the raw-query preparation overlapped the worker. Never wait
             # longer than the remaining budget or cache a reply after a timeout.
             response = pending.result(timeout=max(0, context_budget - (time.perf_counter() - context_started)))
-            cache_trace.update(model=response.get("served_model"), api_calls=response.get("api_calls", 0),
+            cache_trace.update(model=response.get("model") or response.get("served_model"),
+                               api_calls=response.get("api_calls", 0),
                                input_tokens=response.get("input_tokens", 0), output_tokens=response.get("output_tokens", 0))
             stages["context_model"] = response.get("duration_ms", 0)
-            if not response.get("failed") and response.get("served_model") == _CONTEXT_MODEL:
+            if not response.get("failed"):
                 draft = response.get("tool_args") or {}
                 rewrite = draft.get("rewrite") if isinstance(draft, dict) else None
                 scope = draft.get("compatibility") if isinstance(draft, dict) else None
