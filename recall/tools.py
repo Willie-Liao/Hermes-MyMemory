@@ -1060,6 +1060,9 @@ def _guidance_recall(
 ) -> str:
     """Avoid injecting unrelated events or quota fillers into a task's guidance.
 
+    The live fill waits 7s so a structured model call of about 5s is not
+    discarded before its profile can be used. A 1.75s wait recorded timeout
+    after the key and the compatibility object were already valid.
     Reuse resident comparison state when contextual guidance is enabled so
     interpreting a follow-up never re-embeds the corpus or reparses a warm cache.
     Encode the query once and reuse it for the month rows and, on a miss, the
@@ -1112,7 +1115,7 @@ def _guidance_recall(
                       os.environ.get("MYMEMORY_GTE_REVISION", ""))
     context_started = time.perf_counter()
     context_budget = 12.0 if os.environ.get("MYMEMORY_ISOLATED_REPLAY") == "1" and os.environ.get(
-        "MYMEMORY_REPLAY_QUALITY_ONLY") == "1" else 1.75
+        "MYMEMORY_REPLAY_QUALITY_ONLY") == "1" else 7.0
     profile = None
     pending = None
     profile_key = None
