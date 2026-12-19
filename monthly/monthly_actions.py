@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import re
+import statistics
 import sys
 import time
 from dataclasses import replace
@@ -43,25 +44,17 @@ _MONTH_KEY_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
 _GUIDANCE_GATE = 0.92
 _GUIDANCE_EVENT_BETA = 0.95
 _GUIDANCE_EVENT_CAP = 5
-# Lowest gate at that weight whose impostors stay within 2.35 and at least half
-# of the cited events still clear it. Monthly and daily differ by 0.08, so the
-# daily fallback has its own constant.
-_GUIDANCE_COS_GATE = 0.31
-_GUIDANCE_COS_GATE_DAILY = 0.39
-# Provisional weighted-scope admission bar. A synthetic labeled set puts every
-# full profile above it and every sparse or all-weak profile below it. It is
-# not fit on the nine WeChat tasks. A held-out memory sample can replace it.
-_SCOPE_ADMIT = 0.45
+# Independent field floor from the field-minimum probe. A weighted total let one
+# strong field carry a failed one, so each populated field has to clear this alone.
+_FIELD_FLOOR = 0.20
 _ACK_RE = re.compile(
     r"^(?:(?:哈|嗯|好|行|谢)+|可以|收到|了解|明白|ok|okay|thanks|thank you|got it|lol)"
     r"[!！.。,，~～…\s]*$",
     re.IGNORECASE,
 )
 _PILE_SHORT_CHARS = 24
-# Same bar as the cosine gate. 0.85 sat above every R2 score, so a short
-# follow-up could never recover its card. History mode had no labelled
-# short lines (sources are wecom keys), so the margin and tau stay.
-_PILE_FLOOR = 0.31
+# History mode had no labelled short lines (sources are wecom keys), so the
+# margin and tau stay. The body bar is the same per-kind deviation cutoff.
 _PILE_MARGIN = 0.10
 _PILE_EPS_BITS = 0.15
 _PILE_GAP_S = 600
@@ -387,6 +380,27 @@ def _guidance_sim(
         return 0.0
 
 
+def _populated_fields_clear(scores: Any, *, require: bool = False) -> bool:
+    """Reject one weak field on its own so a strong task cannot cover a failed intent.
+
+    An empty score map is a legacy card when no structured contract was required.
+    When the contract is required, that absence is not a match.
+    """
+    if not isinstance(scores, Mapping):
+        return not require
+    populated: list[float] = []
+    for field in ("task", "audience", "situation", "intent"):
+        if field not in scores:
+            continue
+        value = scores[field]
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            continue
+        populated.append(float(value))
+    if not populated:
+        return not require
+    return all(value >= _FIELD_FLOOR for value in populated)
+
+
 def rank_monthly_guidance(
     query: str,
     *,
@@ -407,9 +421,11 @@ def rank_monthly_guidance(
 ) -> list[dict[str, Any]]:
     """Keep weak or inapplicable monthly guidance out of prefetch without changing offline probes.
 
-    When scope preparation is supplied, cached scope scores admit the card before
-    the body gate. Body rank then orders only the cards that qualified, so an
-    outcome that resembles the message cannot rescue a different situation.
+    A fixed body floor kept the bulk of a kind. Each kind now drops scores under
+    its own mean plus three deviations before any field is allowed to rescue it.
+    When scope preparation is supplied, every populated field has to clear its
+    own floor. Body rank then orders only those cards, so an outcome that
+    resembles the message cannot rescue a different situation.
     Prefetch can supply a resolved empty mean so a cold cache is not read again.
 
     Decisions that merely pass the gate must not fill the block and hide a procedure
@@ -753,22 +769,24 @@ def rank_monthly_guidance(
             # are where the weight shows up. A fourth hit does not add more.
             capped = min(int(keyword_n), 3)
             hit["rank"] = sim + 0.12 * (capped / 3.0) ** 2
-        if (
-            not deferred_scope
-            and sim < _GUIDANCE_COS_GATE
-            and scope_candidates is not None
-            and scope_candidates(
-                f"month:{payload.key}:{row.id}", getattr(row, "compatibility", None)
-            )
-        ):
-            hit["via"] = "compatibility"
-            hit["rank"] += 0.8 * (_GUIDANCE_COS_GATE - sim)
-            passed.append(hit)
-        elif sim >= _GUIDANCE_COS_GATE:
-            passed.append(hit)
-        else:
-            below[kind].append(hit)
         scored_all.append(hit)
+
+    kind_sims: dict[str, list[float]] = {"decision": [], "procedure": []}
+    for hit in scored_all:
+        kind_sims[hit["kind"]].append(float(hit["sim"]))
+    kind_cut: dict[str, float | None] = {}
+    for kind_name, sims in kind_sims.items():
+        if len(sims) < 2:
+            kind_cut[kind_name] = None
+        else:
+            kind_cut[kind_name] = statistics.fmean(sims) + 3 * statistics.pstdev(sims)
+    for hit in scored_all:
+        cut = kind_cut[hit["kind"]]
+        hit["threshold"] = cut
+        if cut is not None and float(hit["sim"]) < cut:
+            below[hit["kind"]].append(hit)
+        else:
+            passed.append(hit)
 
     def _rescore(qtext: str, qvec: list[float] | None) -> list[tuple]:
         evt: dict[str, float] = {}
@@ -845,7 +863,7 @@ def rank_monthly_guidance(
             eligible, scores = compatibility_check(
                 f"month:{hit['month']}:{row.id}", getattr(row, "compatibility", None), q, resolved_query
             )
-            if not eligible:
+            if not eligible or not _populated_fields_clear(scores, require=True):
                 continue
             hit["compatibility"] = scores
             eligible_hits.append(hit)
@@ -879,7 +897,13 @@ def rank_monthly_guidance(
                 break
             best = scored[0][0]
             second = scored[1][0] if len(scored) > 1 else 0.0
-            if best >= _PILE_FLOOR and best - second >= _PILE_MARGIN:
+            pile_kind = scored[0][5]
+            pile_sims = [float(item[0]) for item in scored if item[5] == pile_kind]
+            if len(pile_sims) < 2:
+                pile_cut = None
+            else:
+                pile_cut = statistics.fmean(pile_sims) + 3 * statistics.pstdev(pile_sims)
+            if (pile_cut is None or best >= pile_cut) and best - second >= _PILE_MARGIN:
                 piled = "\n".join(pile)
                 hit = _as_hit(scored[0], turns=len(pile), piled=piled)
                 if compatibility_check is not None:
@@ -899,13 +923,14 @@ def rank_monthly_guidance(
         return []
 
     def _tie(hit: dict[str, Any]) -> tuple:
-        """Order a scope-admitted cluster by body rank, and keep the field sum only for the older filter.
+        """Order admitted cards by body rank so a field total cannot reorder them.
 
-        A weighted scope score already decided admission. Using it again as a
-        sort key let a weaker outcome pass the card whose body was the closer fix.
+        A weighted scope score used to break the tie and let a weaker outcome
+        pass the card whose body was the closer fix.
         """
         bucket = -math.floor((hit["rank"] / _GUIDANCE_TIE_EPS) + 1e-9)
-        tail = (
+        return (
+            bucket,
             -hit["s_trig"],
             -hit["overlap"],
             -len(getattr(hit["row"], "evidence", ()) or ()),
@@ -913,16 +938,6 @@ def rank_monthly_guidance(
             -hit["_mon"],
             hit["row"].id,
         )
-        if deferred_scope:
-            return (bucket, *tail)
-        scores = hit.get("compatibility") or {}
-        compatibility = 0.0
-        if isinstance(scores, Mapping):
-            for key, score in scores.items():
-                if key == "final" or isinstance(score, bool) or not isinstance(score, (int, float)):
-                    continue
-                compatibility += max(float(score), 0.0)
-        return (bucket, -compatibility, *tail)
 
     def _procedure_order(hit: dict[str, Any]) -> tuple:
         """Let a 0.053 keyword add pass a 0.05 cosine lead.
@@ -931,12 +946,8 @@ def rank_monthly_guidance(
         undoes the second hit. Decisions stay on that bucket. Scope admission
         does not add another key in front of the body rank.
         """
-        key = _tie(hit)
-        if deferred_scope:
-            bucket, *rest = key
-            return (bucket, -float(hit["rank"]), *rest)
-        bucket, compatibility, *rest = key
-        return (bucket, compatibility, -float(hit["rank"]), *rest)
+        bucket, *rest = _tie(hit)
+        return (bucket, -float(hit["rank"]), *rest)
 
     prefs = sorted((h for h in passed if h["kind"] == "decision"), key=_tie)
     procs = sorted((h for h in passed if h["kind"] == "procedure"), key=_procedure_order)
@@ -950,7 +961,7 @@ def rank_monthly_guidance(
                 eligible, scores = compatibility_check(
                     f"month:{hit['month']}:{row.id}", getattr(row, "compatibility", None), q, resolved_query
                 )
-                if eligible:
+                if eligible and _populated_fields_clear(scores, require=False):
                     hit["compatibility"] = scores
                     admitted.append(hit)
             candidates[:] = sorted(admitted, key=order)

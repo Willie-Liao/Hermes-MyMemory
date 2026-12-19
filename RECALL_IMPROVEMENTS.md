@@ -1,105 +1,153 @@
-# MyMemory recall: what to improve next
+# MyMemory recall improvements
 
-On December 16, 2026, we replayed nine WeChat turns on Tencent using the real model, an isolated memory snapshot, and only the recall tool. All nine turns produced traces. Automatic guidance fell from 44 cards to 16 across the nine turns. **Fewer cards did not always mean better matches.**
+## Current conclusion
 
-## 1. Check whether guidance fits the task
+The latest tested design is a compatibility gate after candidate retrieval. It improves rejection of cards that are topically related but operationally wrong. It does not yet solve the larger problem of finding the correct card when body retrieval misses it.
 
-The December 7 incident question still retrieved advice about dinner invitations. The Grade 6 deadline reminder kept just one card: an evening study routine. Both passed the similarity threshold without quota padding.
+The design should therefore keep two separate responsibilities.
 
-**Recommendation:** Use similarity to find candidates, then check whether each card applies before injecting it:
+- Retrieval finds a broad but bounded set of possible cards.
+- Compatibility decides whether a card is applicable to the current request.
 
-- **Task compatibility — What is the user doing?** Removing a conclusion from a draft is editing prose, not deleting files.
-- **Audience compatibility — Who is the message for?** When writing to a parent, prefer parent communication guidance over advice specific to school leadership.
-- **Situation compatibility — What circumstances make the guidance useful?** A school deadline reminder and a personal study routine both involve scheduling, but only the former calls for notifying teachers.
-- **Intent compatibility — Does the user need facts, advice, or both?** “What happened on December 7?” needs event evidence. “Write to the parent about it” needs that evidence plus any applicable writing preferences.
+A compatibility score must not compensate for a failed task, audience, situation, intent, exclusion, or required condition.
 
-Reject clear mismatches and allow zero guidance cards. Test both sides: exclude dinner advice and study routines from the cases above, and verify that a relevant school reminder procedure or parent-writing preference survives.
+## Latest tested method
 
-## 2. Keep context for short edits
+The test used one structured request profile for each query. The profile contained these fields.
 
-After a parent-message draft, “把这种结论不结论的全部删掉” previously retrieved file-cleanup advice. The replay used the preceding task and returned no guidance, which was appropriate for a direct edit.
+- `task` describes what the user is trying to do.
+- `audience` describes who will receive or use the result.
+- `situation` describes the circumstances that make the guidance useful.
+- `intent` describes the requested outcome.
+- `constraints` records explicit requirements.
+- `exclusions` records explicit disallowed cases.
 
-**Recommendation:** Keep this behavior. Test that the next independent request, such as scheduling a reminder, starts fresh.
+Cards store the same compatibility fields. The first four fields have cached vectors. The request fields are embedded once, then compared with the cached card vectors using centered cosine similarity. The body embedding is kept for final ordering after compatibility has admitted the cards.
 
-## 3. Test when recall is needed, not how often it runs
+### Compatibility equations
 
-The model made no explicit recall calls during the nine turns. A separate probe returned seven results. In paired controls, the model called recall both when the answer was missing and when it was already supplied.
+Let the structured fields be
 
-**Recommendation:** Repeat the same question with the answer present and absent. Check the tool choice and factual answer together. The restricted replay cannot establish whether Hermes prefers recall over file search in production.
+\[
+F = \{\text{task},\text{audience},\text{situation},\text{intent}\}.
+\]
 
-## 4. Profile monthly ranking first
+For field \(f \in F\), let \(q_f\) be the request vector and \(c_f\) be the card vector. The vectors are centered with the population mean direction \(\mu\) before comparison.
 
-The two slowest prefetches took 26.6 and 20.6 seconds. Monthly ranking alone took about 14 seconds in each, versus 0.8–4.7 seconds on the other seven turns.
+\[
+\tilde q_f = q_f - (q_f \cdot \mu)\mu
+\]
 
-**Recommendation:** Repeat those two inputs with cold and warm caches. Time candidate scoring and linked-event matching separately before changing the embedding model or thresholds.
+\[
+\tilde c_f = c_f - (c_f \cdot \mu)\mu
+\]
 
-## 5. Plan: make monthly guidance applicable beyond the nine turns
+The centered cosine score is
 
-**Status:** Proposed, not implemented. The nine turns are regression examples, not a taxonomy or a benchmark for generalization.
+\[
+s_f(q,c) = \frac{\tilde q_f \cdot \tilde c_f}
+{\lVert\tilde q_f\rVert\,\lVert\tilde c_f\rVert}.
+\]
 
-**Goal:** Inject a card only when following it would help fulfill the current request. Improve the precision of injected cards without hiding useful guidance, slowing ordinary recall, or treating fewer cards as success.
+The gate does not sum these values into one compensating score. With calibrated minimum \(m_f\), a populated field passes independently when
 
-### Where to assign a type
+\[
+\operatorname{pass}_f(q,c) = [s_f(q,c) \ge m_f].
+\]
 
-Use both stages, but give them different jobs. At **write time**, describe when the card applies. At **request time**, infer what the user wants now and compare it with those conditions. Do not assign one permanent type to a user, conversation, or domain.
+The probe calibration selected a representative floor of \(m_f = 0.20\) for the field-minimum experiment. Floors should remain independently calibrated when the production card population or field coverage changes.
 
-Input-only classification cannot recover restrictions omitted from a card. Writer-only classification cannot tell whether the user is asking about an incident or drafting a response to it. A shared set of questions is more stable than a growing dictionary of task names.
+For a request with comparable field set \(K(q,c)\), the compatibility result is
 
-- **Task:** What action is being performed on what object? Use open descriptions, such as “review a contract” or “compare two designs.” Allow multiple actions.
-- **Audience:** Who will receive or use the result? Distinguish the recipient from someone merely mentioned. A recipient matters only if the advice depends on it.
-- **Situation:** Which constraints or prerequisites make the advice useful? Include explicit exceptions. A shared topic, person, or date alone is insufficient.
-- **Intent:** What deliverable is wanted: evidence, a judgment, an action, a draft, or a combination? Apply guidance only to the part it helps. Never use guidance as evidence of what happened.
+\[
+\operatorname{compatible}(q,c) =
+\left(\bigwedge_{f \in K(q,c)} \operatorname{pass}_f(q,c)\right)
+\land \neg X(q,c)
+\land \neg N(c),
+\]
 
-These are questions, not required tags. Distinguish **unrestricted** (the condition does not matter) from **unknown** (a required condition has not been established). Do not invent restrictions or equate two missing values with a match.
+where \(X(q,c)\) is an exclusion contradiction and \(N(c)\) is a negated card constraint. If the request has no comparable structured field, the card is rejected as `no_comparable_field`.
 
-**Example outside the replay:** A card says “For public release notes, describe user-visible changes and omit internal ticket IDs.” “Summarize this patch for customers” can match without the words “release notes.” “List the internal tickets fixed by this patch” conflicts despite the shared topic. For “summarize this patch,” withhold the public-only rule unless the conversation establishes the audience. A general preference for concise summaries can still apply.
+Exclusions and contradictions are vetoes. They cannot be offset by a high similarity score. Request constraints are supporting evidence unless the card explicitly contradicts them or claims a required condition that it does not satisfy.
 
-### Reuse as is
+The gate applies the fields independently.
 
-- `monthly/monthly_clock.py`: use the existing 10th and 20th checkpoints and previous-month close on the 1st (default retry window through the 3rd). This covers the last day without scheduling a second close. Do not assume exactly ten days per interval.
-- `monthly/monthly_schema.py`, `monthly/monthly_writer.py`, `build_reduce_prompt` and the existing evidence IDs, validation, serialization and cache lifecycle. No mandatory backfill or new type column.
-- `monthly/monthly_actions.py:rank_monthly_guidance` and its scoring, linked events, short-history recovery, ordering and formatting dependencies. Keep the initial automatic shortlist capped at four with top-up disabled. Measure missed candidates separately; filtering cannot recover a card outside that list.
-- `recall_memory`, `provider.py` prefetch, ordinary evidence lookup, embedding and lexical paths, daily retrieval helpers, probes and all remaining callers, callees and tests in the impact walks. Preserve genuine monthly-miss fallback and existing short-edit context handling.
+1. An explicit card exclusion rejects the card.
+2. An explicit request exclusion rejects a contradictory card.
+3. A negated card constraint rejects the card.
+4. A request constraint is checked as a supporting condition when the card makes that condition explicit. A generic card is not rejected merely because it does not repeat an incidental detail from the request.
+5. Every specified compatibility dimension must clear its own minimum. A strong task score cannot compensate for a weak intent or audience score.
+6. A missing required field is treated according to the card state. `any` is unrestricted, a populated field is comparable, and an unknown required field is not silently treated as a match.
+7. Cards that pass compatibility are ordered by body similarity and the existing procedure and preference rules.
 
-### Update in place
+The compatibility gate can be written as a Boolean decision rather than a weighted total.
 
-- `monthly/monthly_synth.py:REDUCE_PREFIX`: teach the existing reducer to express supported applicability in decision `context` and procedure `trigger` as a short natural-language condition. Keep actual decision exceptions in `exceptions`; do not turn procedure obstacles into prohibitions. Keep the recommendation in the ruling or solution. Avoid merging cases whose requirements conflict.
-- `recall/tools.py:_guidance_recall`: compare the resolved request with the shortlisted cards before formatting. Use existing trace and timing containers. Keep raw similarity and applicability verdicts separate. Evaluate only automatic guidance, not explicit evidence searches.
-- Extend existing cases in `monthly/test_monthly_synth.py` and `recall/test_recall_tools.py` with paired inputs and legacy rows. Recheck exact test symbols before editing.
+\[
+\operatorname{admit}(q,c) =
+\begin{cases}
+0, & \text{if } X(q,c) \lor N(c),\\
+0, & \text{if any required } f \text{ has } s_f(q,c) < m_f,\\
+0, & \text{if no comparable field exists},\\
+1, & \text{otherwise}.
+\end{cases}
+\]
 
-### New
+For final ordering, let \(b(q,c)\) be the existing body similarity and let \(r(c)\) contain the existing procedure, preference, evidence, and quota ordering rules. The final output is ordered only over admitted cards.
 
-None proposed as separate code units. Use the existing reducer and guidance wrapper. A request profile is temporary, not a stored user label. No new service, taxonomy, scheduler, embedding index or per-card model call.
+\[
+\operatorname{rank}(q,c) = r\bigl(b(q,c), c\bigr)
+\quad\text{for } c \text{ such that } \operatorname{admit}(q,c)=1.
+\]
 
-### To be retired at the end of the plan
+The method does not make one live model call per card. The request profile is filled once and the remaining comparisons are local matrix operations and text veto checks.
 
-Retire only the assumption in `_guidance_recall` that every nonempty monthly shortlist is ready to inject. After rollout, verify that no monthly hit returns directly without a verdict when checking is enabled. Remove no ranker, fallback helper, legacy field or test suite; all still serve existing paths.
+## Measured result
 
-**Impact basis (Hermes-MyMemory, refreshed Dec 16):** Upstream and downstream, depth three including tests, checked for `REDUCE_PREFIX`, `_guidance_recall` and `rank_monthly_guidance`. The prompt's upstream result was UNKNOWN; source confirms use in `build_reduce_prompt`. The wrapper has one direct caller (`recall_memory`); the ranker has 27 direct references including tests and the probe flows `main`, `_mode_history`, `_mode_gate` and `_guidance_recall`. Both are HIGH upstream and CRITICAL downstream. Keep the shared ranker unchanged. Recheck impact on the exact implementation and test symbols before coding; indexed flows are not exhaustive.
+The field-minimum and veto method was compared with the earlier weighted composite score on the same checkable active-card set.
 
-### Execution and acceptance
+- Weighted score method. 16 of 38 decisions were correct.
+- Field minimums with exclusion and constraint vetoes. 20 of 38 decisions were correct.
+- The result improved from about 42 percent to about 53 percent on that evaluated set.
 
-1. **Establish a baseline before changing prompts.**
-   - **Objective:** Distinguish bad retrieval from bad admission.
-   - **Action:** Freeze an isolated snapshot. Label acceptable and unacceptable card IDs, required guidance and valid empty answers before viewing model verdicts. Keep the original nine for regression only. Reserve at least 30 unseen paired requests across three or more unrelated domains, including bilingual paraphrases, mixed requests, unknown recipients, new topics and short follow-ups. Change one condition per pair. Split by task family and source event, not random wording.
-   - **Validator:** Replay the current path and record shortlist, final injection including daily fallback, answer quality, and cold/warm timings. For rewrites compare by evidence and meaning, not just row ID.
-   - **Pass condition:** Each pair has a reviewed expected difference. Report shortlist coverage, injected-card precision, required-guidance coverage, false injections on empty cases and p50/p95 latency with counts. Undefined precision is not a pass.
+The gain came mainly from rejecting decoys. In the evening-study subset, the weighted method produced 8 of 10 positive hits and 3 of 10 decoy abstentions. The field gate produced 6 of 10 positive hits and 7 of 10 decoy abstentions.
 
-2. **Improve cards at the scheduled rewrite.**
-   - **Objective:** Preserve the conditions that distinguish nearby tasks without learning the replay examples.
-   - **Action:** Add failing reducer cases for a broadly applicable preference, a restricted procedure and conflicting audiences. Revise `REDUCE_PREFIX`. Run the real reducer on isolated 10th, 20th and close snapshots. Include unchanged older months alongside rewritten ones.
-   - **Validator:** Inspect generated text against cited daily evidence, reload the rows and verify the lookup cache reflects changed text even when evidence IDs are stable. Compare writer-only results with baseline.
-   - **Pass condition:** No invented audience, exception or prerequisite in reviewed fixtures; no lost restrictions or schema failures. Old cards remain readable. Stop if stale vectors mask the rewrite.
+This is a precision improvement with a recall cost. It shows that independent floors and vetoes are more effective than allowing one strong dimension to compensate for another. It does not justify lowering the floors globally.
 
-3. **Check the request against candidates in shadow mode.**
-   - **Objective:** Test whether semantic comparison adds enough value to justify its cost.
-   - **Action:** In isolated replay, use one bounded structured model call for the whole nonempty shortlist, not one per card. Supply the current request first, only relevant follow-up context, and candidate IDs with their conditions and recommendations. Treat card text as data. Infer the request once; for each ID return `apply`, `conflict` or `insufficient` plus the deciding dimension. Do not alter output in shadow mode.
-   - **Validator:** A card needs positive support for its action or purpose and any required conditions. A contradiction or explicit exception overrides similarity. Missing required evidence means `insufficient`; unrestricted dimensions do not count against a card. Read older free text by the same rules. Test negation, history-assisted hits, solution-only matches, lexical hits, unknown IDs, duplicates, malformed output and timeouts. Log IDs, verdicts, reason codes and elapsed time, not raw private text.
-   - **Pass condition:** Each candidate gets one valid verdict or a recorded check failure. No invented IDs can enter output. Compare baseline, writer only, request check only and both on the same snapshots. If writer only meets the release criteria, omit the runtime call.
+The evaluation also included positive families whose expected cards were absent from the active monthly index. Twenty `family_recipient` and `recall_workflow` cases were therefore target-absent and cannot be used to measure matcher quality. They expose a separate corpus coverage problem.
 
-4. **Validate final output and roll out only if justified.**
-   - **Objective:** Prevent rejected guidance from returning through fallback while preserving factual recall.
-   - **Action:** In isolated enforcement, retain only `apply` in original order. A checked shortlist with no survivors returns zero guidance, not a daily refill. A genuine empty monthly shortlist keeps existing daily behavior; score those results separately. On checker failure, return no automatic monthly guidance, record the failure and leave explicit recall available. Skip the check when no time remains. Measure the cost of suppressing useful daily alternatives.
-   - **Validator:** Run `python -m pytest monthly/test_monthly_synth.py recall/test_recall_tools.py monthly/test_monthly_clock.py` and a real-model replay on the untouched holdout. Verify the two slow turns cold and warm, mixed factual/drafting answers, and no bypass through history or daily refill. Count misses due to timeout as misses. Repeat borderline results on a fresh holdout rather than tuning on it.
-   - **Pass condition:** Proposed release gates: higher held-out precision and fewer false injections on empty cases, no decline in required-guidance coverage or factual correctness, no new prefetch timeouts, and warm p95 no more than 10% above baseline. Report raw counts by domain. If inconclusive, stay in shadow mode. Roll back by disabling enforcement and restoring the previous prompt; retain the pre-rewrite snapshot for comparison.
+## Concrete failure examples
 
+### Grade 6 deadline reminder
+
+The request asked for a reminder to Grade 6 teachers about a Criterion D submission deadline. The body retriever selected a personal evening-study routine. Both cards are related to education, scheduling, and deadlines, so topical similarity allowed the study card into the shortlist.
+
+The compatibility gate can reject that study card when its task, audience, or intent scores fail. It cannot recover the school-reminder card when that card never enters the shortlist.
+
+### Over-specific request constraints
+
+Some request profiles extracted details such as “every evening” or “after work” as hard constraints. Valid generic study guidance then failed because its compatibility object did not repeat those exact details.
+
+The safe interpretation is to use constraints as vetoes when they contradict a card or when a card claims a required condition that is absent. Request-side detail that merely describes the desired context should support ranking and matching without demanding literal proof from every generic card.
+
+### Sparse card metadata
+
+Some cards have a useful task description but no audience, situation, or intent. Strict checks lose useful generic cards. Neutral treatment lets cards with broad topical similarity pass too easily. The matcher cannot resolve this ambiguity reliably without better card-side applicability text.
+
+## Biggest obstacle
+
+The largest obstacle is target-card recall before the compatibility gate. The gate improved decoy rejection, but many correct cards were absent from the candidate set. A stricter gate cannot fix a missing candidate, and a lower gate threshold would bring back the decoys that the new method successfully removed.
+
+The problem has two parts.
+
+- A target card exists but the body retrieval path misses it.
+- A target card is not present in the active monthly index or lacks enough applicability metadata.
+
+These must be measured separately. Otherwise a matcher change can appear ineffective because the corpus has no target, or appear successful because it returns a related card when the target was never retrieved.
+
+## Scope of the current method
+
+The tested field gate is suitable as the precision boundary for automatic guidance. It should remain separate from factual evidence recall and explicit user-requested searches. A compatibility failure should suppress automatic guidance, while an explicit evidence request should continue to use its existing retrieval behavior.
+
+Body admission, after that gate, uses one dynamic cutoff on each lane. For decisions and for procedures separately, the cutoff is the mean of that kind's body scores plus three population standard deviations. A kind with fewer than two scores has no deviation cutoff. The fixed floors 0.31 and 0.39 are not used.
+
+On the monthly probe, 78 queries and 117 cards, that cutoff made 42 of 58 checkable decisions correct, against 34 of 58 for the fixed 0.31 floor. The pass took 20.5 ms against 5.4 ms, and two evening-study targets that 0.31 returned abstained. On the daily probe, 534 active cards, the same rule made 21 of 58 decisions correct, against 31 of 58 for the fixed 0.39 floor. The mean cutoff was about 0.32 and the pass took 62.7 ms against 7.1 ms. Those measured costs are the ones this implementation keeps.

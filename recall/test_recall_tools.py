@@ -881,7 +881,8 @@ def test_guidance_mode_monthly_preference_before_procedure(staging, monkeypatch)
     assert reads == [1, 1, 1]
     (staging.parent / "config.yaml").write_text("plugins:\n  entries:\n    MyMemory: {}\n", encoding="utf-8")
     miss = recall_memory("unrelated weather chat", staging=staging, mode="guidance")
-    assert "channel=miss" in miss
+    # A flat zero cloud has no deviation to cut, so the fixed 0.31 miss no longer applies.
+    assert "channel=monthly_guidance" in miss
 
     def rejected_shortlist(_query, *, compatibility_check, **_kwargs):
         """Model a rejected monthly shortlist, distinct from a genuine search miss."""
@@ -1618,6 +1619,14 @@ def _dp_card(root: Path, mem_id: str, type_: str, *, recall_n: float = 0, last: 
     )
 
 
+def _zero_daily_peers(root: Path, cache: dict, count: int = 20) -> None:
+    """Add low body scores so one high card can clear the deviation cutoff."""
+    for index in range(count):
+        mem_id = f"mem-2026-08-02-procedure-peer{index:02d}"
+        _dp_card(root, mem_id, "procedure")
+        cache[mem_id] = {"embedding": [0.0, 1.0]}
+
+
 def _guidance_rows(monkeypatch, rows: list[dict]) -> None:
     monkeypatch.setattr(
         "monthly_actions.rank_monthly_guidance",
@@ -1718,7 +1727,7 @@ def test_daily_guidance_asks_again_when_rerank_returns_one_card(tmp_path, monkey
 
 
 def test_daily_guidance_rank_uses_live_strength(tmp_path, monkeypatch):
-    """Use cached compatibility to break near-ties without re-encoding or trusting stale scope."""
+    """Live strength orders a near-tie. A cached scope cosine must not jump the weaker card ahead."""
     import hashlib
     import json
     import sys
@@ -1751,7 +1760,7 @@ def test_daily_guidance_rank_uses_live_strength(tmp_path, monkeypatch):
     monkeypatch.setattr("recall.embed_cache._load_meta", lambda: {"compatibility": {stale: entry}})
     query = "write an announcement"
     text = recall_memory(query, staging=tmp_path, mode="guidance", k=1)
-    assert text.index(stale) < text.index(fresh)
+    assert text.index(fresh) < text.index(stale)
     assert encoded == [query]
     entry["hash"] = "obsolete"
     text = recall_memory(query, staging=tmp_path, mode="guidance", k=1)
@@ -1794,6 +1803,7 @@ def test_daily_guidance_event_lifts_a_card_the_text_misses(tmp_path, monkeypatch
         filler: {"embedding": [1.0, 0.0]},
         event: {"embedding": [1.0, 0.0]},
     }
+    _zero_daily_peers(tmp_path, cache)
     calls: list[list[str]] = []
 
     def _encode(texts):
@@ -1872,16 +1882,15 @@ def test_daily_guidance_ignores_full_card_when_slots_miss(tmp_path, monkeypatch)
     monkeypatch.setattr("recall.tools.embed_enabled", lambda *_a, **_k: True)
     monkeypatch.setattr("recall.embed._encode_texts", lambda texts: [[1.0, 0.0]])
     monkeypatch.setattr("recall.embed_cache.mean_direction", lambda *_args: None)
-    monkeypatch.setattr(
-        "recall.embed_cache.load_cache",
-        lambda: {
-            good: {"embedding": [1.0, 0.0]},
-            other: {"embedding": [1.0, 0.0]},
-            bad: {"embedding": [1.0, 0.0]},
-            _day_view_id(bad, "obstacle"): {"embedding": [0.0, 1.0]},
-            _day_view_id(bad, "solution"): {"embedding": [0.0, 1.0]},
-        },
-    )
+    cache = {
+        good: {"embedding": [1.0, 0.0]},
+        other: {"embedding": [1.0, 0.0]},
+        bad: {"embedding": [1.0, 0.0]},
+        _day_view_id(bad, "obstacle"): {"embedding": [0.0, 1.0]},
+        _day_view_id(bad, "solution"): {"embedding": [0.0, 1.0]},
+    }
+    _zero_daily_peers(tmp_path, cache)
+    monkeypatch.setattr("recall.embed_cache.load_cache", lambda: cache)
     text = recall_memory("zzzz media delivery", staging=tmp_path, mode="guidance")
     assert good in text and other in text
     assert bad not in text
@@ -1922,8 +1931,8 @@ def test_daily_guidance_shared_event_orders_by_card_score(tmp_path, monkeypatch)
 def test_daily_guidance_keeps_card_when_only_the_event_clears_the_floor(tmp_path, monkeypatch):
     """A 0.20 card score stays under the shared cosine gate; the event centroid does not.
 
-    The daily path uses ``_GUIDANCE_COS_GATE``, so a card the month path would
-    reject cannot come back on a lower raw floor.
+    The event centroid has to clear the kind's deviation cutoff. A raw 0.20 body
+    does not, and a lower raw floor cannot bring that body back by itself.
     """
     lifted = "mem-2026-08-02-procedure-000000000021"
     plain = "mem-2026-08-02-procedure-000000000022"
@@ -1945,15 +1954,14 @@ def test_daily_guidance_keeps_card_when_only_the_event_clears_the_floor(tmp_path
     monkeypatch.setattr("recall.tools.embed_enabled", lambda *_a, **_k: True)
     monkeypatch.setattr("recall.embed._encode_texts", lambda texts: [[1.0, 0.0]])
     monkeypatch.setattr("recall.embed_cache.mean_direction", lambda *_args: None)
-    monkeypatch.setattr(
-        "recall.embed_cache.load_cache",
-        lambda: {
-            lifted: {"embedding": _unit_vec(0.20)},
-            plain: {"embedding": _unit_vec(0.20)},
-            filler: {"embedding": [1.0, 0.0]},
-            event: {"embedding": [1.0, 0.0]},
-        },
-    )
+    cache = {
+        lifted: {"embedding": _unit_vec(0.20)},
+        plain: {"embedding": _unit_vec(0.20)},
+        filler: {"embedding": [1.0, 0.0]},
+        event: {"embedding": [1.0, 0.0]},
+    }
+    _zero_daily_peers(tmp_path, cache)
+    monkeypatch.setattr("recall.embed_cache.load_cache", lambda: cache)
     text = recall_memory("zzzz event situation", staging=tmp_path, mode="guidance")
     assert lifted in text
     assert plain not in text
@@ -2005,25 +2013,75 @@ def test_daily_guidance_full_miss(tmp_path, monkeypatch):
     assert "channel=miss" in text
 
 
-def test_scope_admit_cutoff_keeps_a_full_profile_and_drops_a_sparse_one():
-    """The frozen cutoff is the gap between a usable profile and a sparse or weak one.
+def test_daily_deviation_cutoff_drops_a_mid_score(monkeypatch):
+    """A daily score above 0.39 still drops when it is under the kind's mean plus three deviations.
 
-    It was chosen on these rows, not on the nine WeChat tasks. A singleton uses
-    the same number: one strong card still has to clear it.
+    The trace stores that computed cutoff. A card above it can survive, and a
+    weak intent on that survivor cannot.
     """
-    from monthly_actions import _SCOPE_ADMIT
-    from recall.tools import _scope_weighted
+    import math
+    from types import SimpleNamespace
 
-    weights = {"task": 0.25, "audience": 0.25, "situation": 0.25, "intent": 0.25}
-    full = {"task": 0.8, "audience": 0.8, "situation": 0.8, "intent": 0.8}
-    three = {"task": 0.75, "audience": 0.75, "situation": 0.75, "intent": 0.0}
-    sparse = {"task": 0.8, "intent": 0.8}
-    weak = {"task": 0.3, "audience": 0.3, "situation": 0.3, "intent": 0.3}
-    assert _scope_weighted(full, weights) >= _SCOPE_ADMIT
-    assert _scope_weighted(three, weights) >= _SCOPE_ADMIT
-    assert _scope_weighted(sparse, weights) < _SCOPE_ADMIT
-    assert _scope_weighted(weak, weights) < _SCOPE_ADMIT
-    assert _SCOPE_ADMIT == 0.45
+    from recall.tools import _daily_dp_from_vectors
+
+    def emb(score: float) -> list[float]:
+        return [score, math.sqrt(1.0 - score * score)]
+
+    rows = [("mid", 0.45)] + [(f"bulk-{i}", 0.40) for i in range(46)] + [("high", 0.99)]
+    records = []
+    cache = {}
+    for name, score in rows:
+        records.append(SimpleNamespace(
+            item_type="decision", block_id=name, day="2026-09-01", body=name,
+            related=(), parsed={"importance": 3, "compatibility": {}},
+        ))
+        cache[name] = {"embedding": emb(score)}
+    store = SimpleNamespace(records=records)
+    monkeypatch.setattr("recall.tools.linked_event_scores", lambda *_a, **_k: {})
+
+    def check(card_id, _scope):
+        if card_id == "high":
+            return True, {"task": 0.90, "intent": 0.10}
+        return True, {"task": 0.80, "audience": 0.80, "situation": 0.80, "intent": 0.80}
+
+    trace: dict = {"selected": []}
+    text = _daily_dp_from_vectors(
+        "remind the parent", k=4, store=store, query_vec=[1.0, 0.0], cache=cache, trace=trace,
+        mean_dir=None, compatibility_check=check,
+    )
+    assert "mid" not in text
+    assert "high" not in text
+    assert trace["selected"] == [] or all(item["threshold"] != 0.39 for item in trace["selected"])
+
+    def keep_high(card_id, _scope):
+        return True, {"task": 0.80, "audience": 0.80, "situation": 0.80, "intent": 0.80}
+
+    trace = {"selected": []}
+    text = _daily_dp_from_vectors(
+        "remind the parent", k=4, store=store, query_vec=[1.0, 0.0], cache=cache, trace=trace,
+        mean_dir=None, compatibility_check=keep_high,
+    )
+    assert "high" in text
+    assert "mid" not in text
+    assert trace["selected"][0]["threshold"] > 0.45
+
+
+def test_field_floor_rejects_a_weak_field_and_keeps_a_complete_one():
+    """Each populated field has to clear 0.20. A strong task does not cover a weak intent.
+
+    A field that was never scored is not a failure. An empty score map is,
+    because the weighted total used to treat that absence as a pass.
+    """
+    from monthly_actions import _populated_fields_clear
+
+    assert _populated_fields_clear(
+        {"task": 0.8, "audience": 0.8, "situation": 0.8, "intent": 0.8}
+    )
+    assert _populated_fields_clear({"task": 0.20, "audience": 0.20, "situation": 0.20, "intent": 0.20})
+    assert _populated_fields_clear({"task": 0.8, "intent": 0.8})
+    assert not _populated_fields_clear({"task": 0.9, "audience": 0.9, "situation": 0.9, "intent": 0.19})
+    assert _populated_fields_clear({})
+    assert not _populated_fields_clear({}, require=True)
 
 
 def test_scope_variance_weights_follow_the_spread():
@@ -2146,11 +2204,11 @@ def test_guidance_scope_cosine_reads_the_cache_without_the_cone(tmp_path, monkey
         trace=trace,
     )
     expected = round(_cosine([1.0, 0.0], [1.0, 20.0]), 6)
-    assert captured["eligible"] is True
+    assert captured["eligible"] is False
     assert captured["scores"]["task"] == expected
     assert expected < 0.13
     assert "CACHED CARD TASK" not in encoded
-    assert trace["compatibility"][0]["reason"] == "eligible"
+    assert trace["compatibility"][0]["reason"] == "field_floor"
     assert trace["compatibility"][0]["scores"]["task"] == expected
 
 

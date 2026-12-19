@@ -13,6 +13,7 @@ import math
 import os
 import random
 import re
+import statistics
 import sys
 import time
 from pathlib import Path
@@ -1651,7 +1652,6 @@ def _mode_history() -> None:
     import numpy as np
 
     from monthly_actions import (
-        _GUIDANCE_COS_GATE,
         _GUIDANCE_EVENT_BETA,
         _GUIDANCE_EVENT_CAP,
         _GUIDANCE_GATE,
@@ -1867,13 +1867,18 @@ def _mode_history() -> None:
     step0_hits = 0
     neg_step0 = 0
     for sample, steps in zip(samples, step_lists):
+        step_scores = [score for _row_id, score in steps[0]] if steps and steps[0] else []
+        if len(step_scores) < 2:
+            step_gate = float("-inf")
+        else:
+            step_gate = statistics.fmean(step_scores) + 3 * statistics.pstdev(step_scores)
         kind, _used = _history_decision(
             steps,
             sample["labels"],
             floor=1.1,
             margin=1.1,
             eps=0.0,
-            gate=_GUIDANCE_COS_GATE,
+            gate=step_gate,
             positive=bool(sample["labels"]),
         )
         if kind == "step0" and sample["labels"]:
@@ -1900,13 +1905,18 @@ def _mode_history() -> None:
                     pos_hits = 0
                     neg_hits = 0
                     for sample, steps in zip(samples, step_lists):
+                        step_scores = [score for _row_id, score in steps[0]] if steps and steps[0] else []
+                        if len(step_scores) < 2:
+                            step_gate = float("-inf")
+                        else:
+                            step_gate = statistics.fmean(step_scores) + 3 * statistics.pstdev(step_scores)
                         kind, _used = _history_decision(
                             steps,
                             sample["labels"],
                             floor=floor,
                             margin=margin,
                             eps=eps,
-                            gate=_GUIDANCE_COS_GATE,
+                            gate=step_gate,
                             positive=bool(sample["labels"]),
                             tau=tau,
                         )

@@ -1040,10 +1040,24 @@ def test_guidance_returns_synthesized_month_id(tmp_path, monkeypatch):
         reduce_tokens=1,
         generated_at="2026-09-01T08:00:00+08:00",
     )
+    from dataclasses import replace
+    from monthly_schema import MonthlyDecision
+
+    decoys = tuple(
+        MonthlyDecision(
+            id=f"mem-2026-08-key-decision-decoy{i:02d}",
+            kind="preference",
+            text=f"decoy rule {i} stays distinct from the synthesis",
+            why_it_matters="still changes the next time",
+            evidence=(real.id,),
+        )
+        for i in range(9)
+    )
+    payload = replace(payload, key_decisions=(*decoys, payload.key_decisions[0]))
     folder = tmp_path / "monthly"
     folder.mkdir()
     (folder / "2026-08.md").write_text(dump_yaml(payload), encoding="utf-8")
-    row = payload.key_decisions[0]
+    row = payload.key_decisions[-1]
     bid = scale_block_id(
         {
             "scale": "month",
@@ -1053,10 +1067,19 @@ def test_guidance_returns_synthesized_month_id(tmp_path, monkeypatch):
             "month_key": payload.key,
         }
     )
-    monkeypatch.setattr(
-        "recall.embed_cache.load_cache",
-        lambda: {bid: {"embedding": [1.0, 0.0]}},
-    )
+    cache = {bid: {"embedding": [1.0, 0.0]}}
+    for decoy in decoys:
+        decoy_id = scale_block_id(
+            {
+                "scale": "month",
+                "kind": "dp",
+                "text": decoy.lookup_text().strip(),
+                "mem_id": decoy.id,
+                "month_key": payload.key,
+            }
+        )
+        cache[decoy_id] = {"embedding": [0.0, 1.0]}
+    monkeypatch.setattr("recall.embed_cache.load_cache", lambda: cache)
     monkeypatch.setattr("recall.embed_cache.mean_direction", lambda cache=None: None)
 
     def _encode(texts):
@@ -1180,7 +1203,7 @@ def test_guidance_cache_miss_stays_lexical(tmp_path, monkeypatch):
     monkeypatch.setattr("recall.embed._encode_texts", _encode)
     hits = rank_monthly_guidance("prefetch正常吗", staging=tmp_path)
     assert calls == []
-    assert all(hit["row"].id != payload.key_decisions[0].id for hit in hits)
+    assert hits and all(hit["sim"] == 0.0 for hit in hits)
 
 
 def _note_ok(**kwargs):
@@ -1557,6 +1580,11 @@ def _key_decision(i: int, *, month: str = "2026-08", cosine: float = 0.99, **kwa
     return row, cosine
 
 
+def _bulk_procedures(start: int, count: int, cosine: float = 0.10):
+    """Give a two-card comparison enough low peers that both highs clear the deviation cutoff."""
+    return [_key_procedure(start + i, cosine=cosine) for i in range(count)]
+
+
 def _key_procedure(i: int, *, month: str = "2026-08", cosine: float = 0.97, **kwargs):
     from monthly_schema import MonthlyProcedure
 
@@ -1594,7 +1622,7 @@ def _write_ranked_month(tmp_path, monkeypatch, specs, *, key="2026-08"):
         path.unlink()
     for index, month in enumerate(months):
         d_slice = decisions[index * 12 : (index + 1) * 12]
-        p_slice = procedures[index * 12 : (index + 1) * 12]
+        p_slice = procedures[index * 8 : (index + 1) * 8]
         if not d_slice and not p_slice:
             continue
         body = replace(
@@ -1638,36 +1666,135 @@ def test_guidance_share_is_six_when_both_kinds_are_plentiful(tmp_path, monkeypat
     hits = rank_monthly_guidance("zzzz guidance probe", staging=tmp_path, limit=12)
     assert _counts(hits) == (6, 6)
 
-    # Only two decision slots: a supported row below the old cutoff can now win.
+    # A weak intent cannot take a slot from the card whose fields all clear.
     wanted = specs[4][0].id
     automatic = rank_monthly_guidance(
         "zzzz guidance probe", staging=tmp_path, limit=4,
-        compatibility_check=lambda identity, *_: (True, {"task": 0.9} if identity.endswith(wanted) else {}),
+        compatibility_check=lambda identity, *_: (
+            (True, {"task": 0.9, "audience": 0.9, "situation": 0.9, "intent": 0.9})
+            if str(identity).endswith(wanted)
+            else (True, {"task": 0.9, "intent": 0.1})
+        ),
     )
     assert wanted in {h["row"].id for h in automatic}
 
 
-def test_scope_admission_keeps_a_low_body_card_and_ranks_qualifiers_by_body(tmp_path, monkeypatch):
-    """A situation match outside the old body shortlist stays in, and body rank orders the ones that qualify.
+def test_independent_field_floor_rejects_a_strong_task_with_a_weak_intent(tmp_path, monkeypatch):
+    """A high task score must not carry a weak intent, or a related card would pass the wrong job."""
+    from monthly_actions import rank_monthly_guidance
 
-    The body gate and the top-eight cut used to hide that card. A rejected card
-    must not come back on a high body score, and a lower scope score must not
-    lose to a weaker outcome once both have qualified.
+    row, _cosine = _key_decision(1, cosine=0.99)
+    _write_ranked_month(tmp_path, monkeypatch, [(row, 0.99)])
+
+    def check(_identity, *_args):
+        return True, {"task": 0.90, "audience": 0.90, "situation": 0.90, "intent": 0.10}
+
+    hits = rank_monthly_guidance(
+        "zzzz guidance probe", staging=tmp_path, compatibility_check=check,
+    )
+    assert hits == []
+
+
+def test_independent_field_floor_keeps_a_card_on_every_populated_floor(tmp_path, monkeypatch):
+    """A card passes only when every populated field clears its own floor, including one sitting on it."""
+    from monthly_actions import rank_monthly_guidance
+
+    row, _cosine = _key_decision(1, cosine=0.99)
+    _write_ranked_month(tmp_path, monkeypatch, [(row, 0.99)])
+
+    def check(_identity, *_args):
+        return True, {"task": 0.20, "audience": 0.20, "situation": 0.20, "intent": 0.20}
+
+    hits = rank_monthly_guidance(
+        "zzzz guidance probe", staging=tmp_path, compatibility_check=check,
+    )
+    assert [hit["row"].id for hit in hits] == [row.id]
+
+
+def test_body_cutoff_drops_a_score_above_the_old_constant(tmp_path, monkeypatch):
+    """A body score above 0.31 still drops when it sits under the kind's mean plus three deviations.
+
+    The fixed floor would have kept that mid card. The deviation cutoff is what
+    the trace records, so a later reader does not treat 0.31 as the bar.
+    """
+    from monthly_actions import rank_monthly_guidance
+
+    specs = [_key_decision(i, cosine=0.40) for i in range(46)]
+    mid = _key_decision(90, cosine=0.45)
+    high = _key_decision(91, cosine=0.99)
+    _write_ranked_month(tmp_path, monkeypatch, [*specs, mid, high])
+
+    def check(_identity, *_args):
+        return True, {"task": 0.80, "audience": 0.80, "situation": 0.80, "intent": 0.80}
+
+    hits = rank_monthly_guidance(
+        "zzzz guidance probe", staging=tmp_path, compatibility_check=check,
+    )
+    ids = [hit["row"].id for hit in hits]
+    assert high[0].id in ids
+    assert mid[0].id not in ids
+    assert hits[0]["threshold"] > 0.45
+
+
+def test_qualified_card_beats_an_incompatible_higher_body(tmp_path, monkeypatch):
+    """An incompatible card stays out even when its body is the higher one.
+
+    Both bodies clear the deviation cutoff. The field gate, not the body score,
+    is what removes the decoy.
+    """
+    from monthly_actions import rank_monthly_guidance
+
+    specs = [_key_decision(i, cosine=0.40) for i in range(46)]
+    qualified = _key_decision(90, cosine=0.90)
+    decoy = _key_decision(91, cosine=0.99)
+    _write_ranked_month(tmp_path, monkeypatch, [*specs, qualified, decoy])
+
+    def check(identity, *_args):
+        if str(identity).endswith(decoy[0].id):
+            return False, {"task": 0.90, "audience": 0.90, "situation": 0.90, "intent": 0.90}
+        return True, {"task": 0.90, "audience": 0.90, "situation": 0.90, "intent": 0.90}
+
+    hits = rank_monthly_guidance(
+        "zzzz guidance probe", staging=tmp_path, compatibility_check=check,
+    )
+    ids = [hit["row"].id for hit in hits]
+    assert ids[0] == qualified[0].id
+    assert decoy[0].id not in ids
+
+
+def test_no_compatible_monthly_card_returns_nothing(tmp_path, monkeypatch):
+    """A vetoed monthly card returns no monthly hit, so the daily fallback is the only remaining lane."""
+    from monthly_actions import rank_monthly_guidance
+
+    row, _cosine = _key_decision(1, cosine=0.99)
+    _write_ranked_month(tmp_path, monkeypatch, [(row, 0.99)])
+
+    def check(_identity, *_args):
+        return False, {}
+
+    assert rank_monthly_guidance(
+        "zzzz guidance probe", staging=tmp_path, compatibility_check=check,
+    ) == []
+
+
+def test_scope_admission_keeps_a_low_body_card_and_ranks_qualifiers_by_body(tmp_path, monkeypatch):
+    """Body rank orders cards that clear the deviation cutoff. A rejected card stays out.
+
+    A lower field total must not jump ahead of the closer body once both have
+    qualified. The bulk under the cutoff does not come back through scope.
     """
     from monthly_actions import rank_monthly_guidance
     from recall.tools import _apply_scope_order
 
-    loud = [_key_decision(i, cosine=0.99) for i in range(9)]
-    quiet = _key_decision(20, cosine=0.20)
-    blocked = _key_decision(21, cosine=0.99)
-    _write_ranked_month(tmp_path, monkeypatch, [*loud, quiet, blocked])
+    bulk = [_key_decision(i, cosine=0.40) for i in range(46)]
+    close_low = _key_decision(90, cosine=0.90)
+    close_high = _key_decision(91, cosine=0.99)
+    _write_ranked_month(tmp_path, monkeypatch, [*bulk, close_low, close_high])
 
-    def check(identity, *_args):
-        if str(identity).endswith(blocked[0].id):
-            return False, {}
-        if str(identity).endswith(quiet[0].id):
+    def close_check(identity, *_args):
+        if str(identity).endswith(close_low[0].id):
             return True, {"task": 0.9, "audience": 0.9, "situation": 0.9, "intent": 0.9}
-        return True, {"task": 0.2, "audience": 0.2, "situation": 0.2, "intent": 0.2}
+        return True, {"task": 0.5, "audience": 0.5, "situation": 0.5, "intent": 0.5}
 
     def prepare(hits, relock=True):
         _apply_scope_order(hits, state={}, relock=relock)
@@ -1677,30 +1804,31 @@ def test_scope_admission_keeps_a_low_body_card_and_ranks_qualifiers_by_body(tmp_
         "zzzz guidance probe",
         staging=tmp_path,
         limit=4,
-        compatibility_check=check,
+        compatibility_check=close_check,
         scope_candidates=prepare,
     )
-    ids = [hit["row"].id for hit in hits]
-    assert ids == [quiet[0].id]
-    assert blocked[0].id not in ids
+    assert [hit["row"].id for hit in hits][0] == close_high[0].id
+    assert close_low[0].id in {hit["row"].id for hit in hits}
 
-    close_low = _key_decision(3, cosine=0.90)
-    close_high = _key_decision(4, cosine=0.99)
-    _write_ranked_month(tmp_path, monkeypatch, [close_low, close_high])
+    blocked = _key_decision(92, cosine=0.99)
+    qualified = _key_decision(93, cosine=0.90)
+    _write_ranked_month(tmp_path, monkeypatch, [*bulk, blocked, qualified])
 
-    def close_check(identity, *_args):
-        if str(identity).endswith(close_low[0].id):
-            return True, {"task": 0.9, "audience": 0.9, "situation": 0.9, "intent": 0.9}
-        return True, {"task": 0.5, "audience": 0.5, "situation": 0.5, "intent": 0.5}
+    def check(identity, *_args):
+        if str(identity).endswith(blocked[0].id):
+            return False, {"task": 0.9, "audience": 0.9, "situation": 0.9, "intent": 0.9}
+        return True, {"task": 0.9, "audience": 0.9, "situation": 0.9, "intent": 0.9}
 
     hits = rank_monthly_guidance(
         "zzzz guidance probe",
         staging=tmp_path,
         limit=4,
-        compatibility_check=close_check,
+        compatibility_check=check,
         scope_candidates=prepare,
     )
-    assert [hit["row"].id for hit in hits][0] == close_high[0].id
+    ids = [hit["row"].id for hit in hits]
+    assert ids[0] == qualified[0].id
+    assert blocked[0].id not in ids
 
 
 def test_guidance_spills_unused_procedure_slots_to_decisions(tmp_path, monkeypatch):
@@ -1717,7 +1845,7 @@ def test_guidance_tops_up_two_procedures_from_below_the_gate(tmp_path, monkeypat
 
     specs = [_key_decision(i) for i in range(14)]
     specs.append(_key_procedure(0, cosine=0.95))
-    specs.extend(_key_procedure(i, cosine=0.2) for i in range(1, 4))
+    specs.extend(_key_procedure(i, cosine=0.2) for i in range(1, 10))
     _write_ranked_month(tmp_path, monkeypatch, specs)
     hits = rank_monthly_guidance("zzzz guidance probe", staging=tmp_path, limit=12)
     assert _counts(hits) == (10, 2)
@@ -1728,7 +1856,8 @@ def test_guidance_tops_up_when_no_procedure_passed(tmp_path, monkeypatch):
     from monthly_actions import rank_monthly_guidance
 
     specs = [_key_decision(i) for i in range(14)]
-    specs.extend(_key_procedure(i, cosine=0.2) for i in range(3))
+    specs.extend(_key_procedure(i, cosine=0.2) for i in range(8))
+    specs.append(_key_procedure(8, cosine=0.50))
     _write_ranked_month(tmp_path, monkeypatch, specs)
     hits = rank_monthly_guidance("zzzz guidance probe", staging=tmp_path, limit=12)
     assert _counts(hits) == (10, 2)
@@ -1740,8 +1869,10 @@ def test_guidance_tops_up_when_no_procedure_passed(tmp_path, monkeypatch):
 def test_guidance_miss_does_not_top_up(tmp_path, monkeypatch):
     from monthly_actions import rank_monthly_guidance
 
-    specs = [_key_decision(i, cosine=0.2) for i in range(4)]
-    specs += [_key_procedure(i, cosine=0.2) for i in range(4)]
+    specs = [_key_decision(i, cosine=0.2) for i in range(8)]
+    specs.append(_key_decision(8, cosine=0.50))
+    specs += [_key_procedure(i, cosine=0.2) for i in range(8)]
+    specs.append(_key_procedure(8, cosine=0.50))
     _write_ranked_month(tmp_path, monkeypatch, specs)
     assert rank_monthly_guidance("zzzz guidance probe", staging=tmp_path, limit=12) == []
 
@@ -1954,7 +2085,11 @@ def test_guidance_event_view_lifts_card_and_records_every_score(tmp_path, monkey
     quiet = _event_view_decision(
         "beta rule unrelated", ("mem-2026-08-15-decision-quiet",), suffix="quiet"
     )
-    _write_event_view_month(tmp_path, [lifted, quiet])
+    fillers = [
+        _event_view_decision(f"filler {i}", (f"mem-ev-{i}",), suffix=f"fill{i}")
+        for i in range(8)
+    ]
+    _write_event_view_month(tmp_path, [lifted, quiet, *fillers])
     newest = "mem-2026-08-12-event-9625547B667B"
     daily = tmp_path / "daily"
     daily.mkdir(parents=True)
@@ -1973,6 +2108,7 @@ def test_guidance_event_view_lifts_card_and_records_every_score(tmp_path, monkey
         _month_cache_key(lifted): {"embedding": [0.0, 1.0, 0.0]},
         _month_cache_key(quiet): {"embedding": [0.0, 1.0, 0.0]},
         newest: {"embedding": [1.0, 0.0, 0.0]},
+        **{_month_cache_key(row): {"embedding": [0.0, 1.0, 0.0]} for row in fillers},
     }
     calls: list[list[str]] = []
 
@@ -1997,7 +2133,7 @@ def test_guidance_event_view_lifts_card_and_records_every_score(tmp_path, monkey
     assert [hit["row"].id for hit in event_hits] == [lifted.id]
     assert all(hit["topup"] for hit in hits if hit["row"].id == quiet.id)
     assert calls == [[query]]
-    assert {row["id"] for row in scores} == {lifted.id, quiet.id}
+    assert {lifted.id, quiet.id} <= {row["id"] for row in scores}
     lifted_score = next(row for row in scores if row["id"] == lifted.id)
     assert set(lifted_score) >= {"s_trig", "s_use", "sim"}
     assert "bias" not in lifted_score
@@ -2040,7 +2176,11 @@ def test_guidance_event_view_ignores_rejected_and_keeps_newest(tmp_path, monkeyp
 
     cited = "mem-2026-08-15-decision-55091D2900CD"
     row = _event_view_decision("alpha rule unrelated", (cited,), suffix="capped")
-    _write_event_view_month(tmp_path, [row])
+    fillers = [
+        _event_view_decision(f"filler {i}", (f"mem-cap-{i}",), suffix=f"cap{i}")
+        for i in range(9)
+    ]
+    _write_event_view_month(tmp_path, [row, *fillers])
     newest = "mem-2026-08-12-event-9625547B667B"
     oldest = "mem-2026-08-01-event-a"
     cache = {
@@ -2048,19 +2188,23 @@ def test_guidance_event_view_ignores_rejected_and_keeps_newest(tmp_path, monkeyp
         newest: {"embedding": [0.0, 1.0]},
         "mem-2026-08-08-event-g": {"embedding": [0.0, 1.0]},
         oldest: {"embedding": [1.0, 0.0]},
+        **{_month_cache_key(item): {"embedding": [0.0, 1.0]} for item in fillers},
     }
     monkeypatch.setattr(monthly_actions, "_GUIDANCE_EVENT_CAP", 1)
     monkeypatch.setattr("recall.embed_cache.mean_direction", lambda cache=None: None)
     monkeypatch.setattr("recall.embed._encode_texts", lambda texts: [[1.0, 0.0]])
     store = BlockIndex()
     query = "zzzz event situation"
-    assert rank_monthly_guidance(query, staging=tmp_path, store=store, cache=cache) == []
+    first = rank_monthly_guidance(query, staging=tmp_path, store=store, cache=cache)
+    assert all(hit["via"] != "event" for hit in first)
     cache[newest] = {"embedding": [1.0, 0.0]}
     # Drop the older vectors for this call. They stay in the hub bank, and either
     # a card-aligned or a centroid-aligned vector cancels the single-event lift.
     held_old = cache.pop(oldest)
     held_mid = cache.pop("mem-2026-08-08-event-g")
-    hits = rank_monthly_guidance(query, staging=tmp_path, store=store, cache=cache)
+    hits = rank_monthly_guidance(
+        query, staging=tmp_path, store=store, cache=cache, allow_topup=False,
+    )
     assert [hit["row"].id for hit in hits] == [row.id]
     cache[oldest] = {"embedding": [0.0, 1.0]}
     cache["mem-2026-08-08-event-g"] = {"embedding": [0.0, 1.0]}
@@ -2069,7 +2213,10 @@ def test_guidance_event_view_ignores_rejected_and_keeps_newest(tmp_path, monkeyp
     path = tmp_path / "memories" / "staging" / "daily" / "2026-08-12.md"
     path.write_text(path.read_text(encoding="utf-8").replace("status: candidate", "status: rejected"), encoding="utf-8")
     rejected_store = BlockIndex()
-    assert rank_monthly_guidance(query, staging=tmp_path, store=rejected_store, cache=cache) == []
+    rejected_hits = rank_monthly_guidance(
+        query, staging=tmp_path, store=rejected_store, cache=cache, allow_topup=False,
+    )
+    assert all(hit["via"] != "event" for hit in rejected_hits)
 
 
 def test_guidance_same_event_orders_rows_by_index_score(tmp_path, monkeypatch):
@@ -2252,7 +2399,7 @@ def test_pile_recovers_a_short_follow_up(tmp_path, monkeypatch):
     from monthly_actions import format_guidance_hits, rank_monthly_guidance
 
     proc, _cosine = _key_procedure(1, cosine=0.97, trigger="把周报发到微信")
-    _write_ranked_month(tmp_path, monkeypatch, [(proc, 0.97)])
+    _write_ranked_month(tmp_path, monkeypatch, [(proc, 0.97), *_bulk_procedures(10, 9, 0.0)])
     calls: list = []
     monkeypatch.setattr("recall.embed._encode_texts", _pile_encode(calls))
     alone = rank_monthly_guidance("发给我", staging=tmp_path, now=1_000_000)
@@ -2276,7 +2423,7 @@ def test_pile_stops_on_a_time_gap(tmp_path, monkeypatch):
     from monthly_actions import rank_monthly_guidance
 
     proc, _cosine = _key_procedure(1, cosine=0.97)
-    _write_ranked_month(tmp_path, monkeypatch, [(proc, 0.97)])
+    _write_ranked_month(tmp_path, monkeypatch, [(proc, 0.97), *_bulk_procedures(10, 9, 0.0)])
     calls: list = []
     monkeypatch.setattr("recall.embed._encode_texts", _pile_encode(calls))
     hits = rank_monthly_guidance(
@@ -2311,7 +2458,7 @@ def test_pile_skips_a_long_line(tmp_path, monkeypatch):
     from monthly_actions import rank_monthly_guidance
 
     proc, _cosine = _key_procedure(1, cosine=0.97)
-    _write_ranked_month(tmp_path, monkeypatch, [(proc, 0.97)])
+    _write_ranked_month(tmp_path, monkeypatch, [(proc, 0.97), *_bulk_procedures(10, 9, 0.0)])
     calls: list = []
     monkeypatch.setattr("recall.embed._encode_texts", _pile_encode(calls))
     query = "发给我" + (" x" * 20)
@@ -2330,7 +2477,7 @@ def test_pile_stops_when_entropy_does_not_drop(tmp_path, monkeypatch):
     from monthly_actions import rank_monthly_guidance
 
     proc, _cosine = _key_procedure(1, cosine=0.99)
-    _write_ranked_month(tmp_path, monkeypatch, [(proc, 0.99)])
+    _write_ranked_month(tmp_path, monkeypatch, [(proc, 0.99), *_bulk_procedures(10, 9, 0.0)])
     calls: list = []
 
     def encode(texts):
@@ -2354,9 +2501,8 @@ def test_pile_stops_at_six_lines(tmp_path, monkeypatch):
     from monthly_actions import rank_monthly_guidance
 
     proc, _cosine = _key_procedure(1, cosine=0.99)
-    _write_ranked_month(tmp_path, monkeypatch, [(proc, 0.99)])
+    _write_ranked_month(tmp_path, monkeypatch, [(proc, 0.99), *_bulk_procedures(10, 9, 0.0)])
     calls: list = []
-    monkeypatch.setattr(monthly_actions, "_PILE_FLOOR", 2.0)
     monkeypatch.setattr(monthly_actions, "_PILE_EPS_BITS", -1.0)
     monkeypatch.setattr(
         "recall.embed._encode_texts",
@@ -2538,6 +2684,7 @@ def test_guidance_uses_daily_canonicals_when_the_month_row_has_none(tmp_path, mo
     ahead = [
         _key_procedure(0, cosine=0.80, evidence=(evidence_id,), procedure_keywords=()),
         _key_procedure(1, cosine=0.85),
+        *_bulk_procedures(20, 20, 0.10),
     ]
     _write_ranked_month(tmp_path, monkeypatch, ahead)
     ahead_hits = rank_monthly_guidance("家长", staging=tmp_path, limit=12)
@@ -2563,6 +2710,7 @@ def test_guidance_keyword_hit_beats_cosine_and_keeps_decisions(tmp_path, monkeyp
         _key_decision(0, cosine=0.99),
         _key_procedure(0, cosine=0.80, procedure_keywords=one),
         _key_procedure(1, cosine=0.85),
+        *_bulk_procedures(20, 20, 0.10),
     ]
     _write_ranked_month(tmp_path, monkeypatch, specs)
     one_hit = rank_monthly_guidance("消息", staging=tmp_path, limit=12)
@@ -2577,6 +2725,7 @@ def test_guidance_keyword_hit_beats_cosine_and_keeps_decisions(tmp_path, monkeyp
         [
             _key_procedure(0, cosine=0.80, procedure_keywords=two),
             _key_procedure(1, cosine=0.85),
+            *_bulk_procedures(20, 20, 0.10),
         ],
     )
     two_hit = rank_monthly_guidance("家长消息", staging=tmp_path, limit=12)
@@ -2587,6 +2736,7 @@ def test_guidance_keyword_hit_beats_cosine_and_keeps_decisions(tmp_path, monkeyp
         [
             _key_procedure(0, cosine=0.80, procedure_keywords=three),
             _key_procedure(1, cosine=0.85),
+            *_bulk_procedures(20, 20, 0.10),
         ],
     )
     three_hit = rank_monthly_guidance("家长消息提醒", staging=tmp_path, limit=12)
@@ -2597,6 +2747,7 @@ def test_guidance_keyword_hit_beats_cosine_and_keeps_decisions(tmp_path, monkeyp
         [
             _key_procedure(0, cosine=0.80, procedure_keywords=one_char),
             _key_procedure(1, cosine=0.85),
+            *_bulk_procedures(20, 20, 0.10),
         ],
     )
     short = rank_monthly_guidance("给家长写一个消息", staging=tmp_path, limit=12)
@@ -2608,6 +2759,7 @@ def test_guidance_keyword_hit_beats_cosine_and_keeps_decisions(tmp_path, monkeyp
         [
             _key_procedure(0, cosine=0.80, procedure_keywords=phrase),
             _key_procedure(1, cosine=0.85),
+            *_bulk_procedures(20, 20, 0.10),
         ],
     )
     one_phrase = rank_monthly_guidance("field trip", staging=tmp_path, limit=12)

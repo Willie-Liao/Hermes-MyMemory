@@ -10,6 +10,7 @@ import hashlib
 import json
 import math
 import os
+import statistics
 import threading
 import time
 from collections import OrderedDict
@@ -541,14 +542,13 @@ def _scope_weighted(scores: Mapping[str, Any], weights: Mapping[str, float]) -> 
 
 
 def _apply_scope_order(hits: list[Any], *, state: dict[str, Any], relock: bool = True) -> None:
-    """Lock variance weights on the scope-eligible rows, then drop those under the admission cutoff.
+    """Lock variance weights for the trace without using them to admit a card.
 
-    The weights describe the whole eligible set. Dropping the weak rows first
-    would make a flat column look informative. A second pass keeps the locked
-    weights so the cutoff is the same number for every card in the tier.
+    A weighted total let one strong field carry a failed one. Admission is the
+    independent field floor applied before this stamp, so every row that arrives
+    stays. Dropping here would judge the survivors on a scale the rejected rows
+    had already changed.
     """
-    from monthly_actions import _SCOPE_ADMIT
-
     if relock or not state.get("weights"):
         weights = _scope_variance_weights(
             [
@@ -575,19 +575,8 @@ def _apply_scope_order(hits: list[Any], *, state: dict[str, Any], relock: bool =
                 continue
             scores["final"] = _scope_weighted(scores, weights)
             scores["weights"] = dict(weights)
-    cutoff = float(_SCOPE_ADMIT)
-    state["cutoff"] = cutoff
-    kept: list[Any] = []
-    dropped: list[Any] = []
-    for hit in hits:
-        scores = hit.get("compatibility")
-        final = scores.get("final") if isinstance(scores, dict) else None
-        if isinstance(final, (int, float)) and not isinstance(final, bool) and float(final) >= cutoff:
-            kept.append(hit)
-        else:
-            dropped.append(hit)
-    hits[:] = kept
-    state["below_cutoff"] = dropped
+    state["cutoff"] = None
+    state["below_cutoff"] = []
 
 
 def linked_event_scores(
@@ -989,8 +978,9 @@ def _daily_dp_from_vectors(
 ) -> str:
     """Keep weak or inapplicable daily matches out of prefetch after the monthly gate rejects them.
 
-    A separate raw-cosine floor let a daily card through after the month path
-    had already rejected that similarity. A slotted procedure is the max of its
+    A fixed daily cosine let the bulk of a large daily set through. Each kind now
+    keeps only scores at or above its own mean plus three deviations, and a scope
+    match cannot lift a card up to that line. A slotted procedure is the max of its
     obstacle and solution views, so the full-card vector cannot admit a card
     whose slots miss. A body without those slots keeps the full-card vector.
     The centroid is that card's own events, the same usage vector monthly
@@ -1002,12 +992,12 @@ def _daily_dp_from_vectors(
     if str(mdir) not in sys.path:
         sys.path.insert(0, str(mdir))
     from monthly_actions import (
-        _GUIDANCE_COS_GATE_DAILY,
         _GUIDANCE_EVENT_BETA,
         _GUIDANCE_EVENT_CAP,
         _GUIDANCE_KIND_FLOOR,
         _GUIDANCE_KIND_SHARE,
         _GUIDANCE_TIE_EPS,
+        _populated_fields_clear,
     )
 
     allowed = {"decision", "procedure"}
@@ -1079,13 +1069,6 @@ def _daily_dp_from_vectors(
         else:
             via = "card"
         parsed = rec.parsed
-        if (
-            not deferred_scope
-            and scope_candidates is not None
-            and combined < _GUIDANCE_COS_GATE_DAILY
-            and scope_candidates(rec.block_id, parsed.get("compatibility"))
-        ):
-            combined, via = _GUIDANCE_COS_GATE_DAILY, "compatibility"
         strength = strength_value(
             recall_n=float(parsed.get("recall_n") or 0.0),
             first_seen=parsed.get("first_seen") or parsed.get("valid_from"),
@@ -1099,17 +1082,30 @@ def _daily_dp_from_vectors(
                 "s_card": s_card, "s_use": s_use,
                 "via": via,
                 "rank": 0.8 * combined + 0.2 * (strength / 10.0),
-                "above": combined >= _GUIDANCE_COS_GATE_DAILY,
             }
         )
-    above = [item for item in scored if item["above"]]
+    kind_scores: dict[str, list[float]] = {}
+    for item in scored:
+        kind_scores.setdefault(item["rec"].item_type, []).append(float(item["s"]))
+    kind_cut: dict[str, float | None] = {}
+    for kind_name, values in kind_scores.items():
+        if len(values) < 2:
+            kind_cut[kind_name] = None
+        else:
+            kind_cut[kind_name] = statistics.fmean(values) + 3 * statistics.pstdev(values)
+    for item in scored:
+        item["threshold"] = kind_cut[item["rec"].item_type]
+    above = [
+        item for item in scored
+        if item["threshold"] is None or float(item["s"]) >= float(item["threshold"])
+    ]
     if deferred_scope and compatibility_check is not None:
-        # Same admission as monthly: every daily card, then the cutoff, then body rank.
+        # Body cutoff first. A scope match under that cutoff must not be lifted back in.
         eligible: list[dict[str, Any]] = []
-        for item in scored:
+        for item in above:
             rec = item["rec"]
             admit, scores = compatibility_check(rec.block_id, rec.parsed.get("compatibility"))
-            if not admit:
+            if not admit or not _populated_fields_clear(scores, require=True):
                 continue
             item["compatibility"] = scores
             eligible.append(item)
@@ -1120,7 +1116,7 @@ def _daily_dp_from_vectors(
         for item in sorted(above, key=lambda hit: -hit["rank"])[:16]:
             rec = item["rec"]
             admit, scores = compatibility_check(rec.block_id, rec.parsed.get("compatibility"))
-            if admit:
+            if admit and _populated_fields_clear(scores, require=False):
                 item["compatibility"] = scores
                 checked.append(item)
         above = checked
@@ -1128,23 +1124,14 @@ def _daily_dp_from_vectors(
         return f"## Memory / recall  channel=miss  q={query}\n"
 
     def _order(item: dict[str, Any]) -> tuple:
-        """Order scope-admitted daily cards by body rank. The older filter still breaks ties with the field sum.
+        """Order admitted daily cards by body rank so a field total cannot reorder them.
 
-        A scope score already decided which cards remain. Sorting by it again
+        A field score already decided which cards remain. Sorting by the total
         would put a weaker outcome ahead of the closer daily fix.
         """
         rank = float(item["rank"])
         bucket = math.floor(rank / _GUIDANCE_TIE_EPS + 1e-9)
-        if deferred_scope:
-            return (-bucket, -rank, -item["s_card"], item["rec"].block_id)
-        scores = item.get("compatibility") or {}
-        total = 0.0
-        if isinstance(scores, Mapping):
-            for key, score in scores.items():
-                if key == "final" or isinstance(score, bool) or not isinstance(score, (int, float)):
-                    continue
-                total += max(float(score), 0.0)
-        return (-bucket, -total, -rank, -item["s_card"], item["rec"].block_id)
+        return (-bucket, -rank, -item["s_card"], item["rec"].block_id)
 
     above.sort(key=_order)
     by_kind: dict[str, list[dict[str, Any]]] = {"decision": [], "procedure": []}
@@ -1172,7 +1159,7 @@ def _daily_dp_from_vectors(
                 "id": rec.block_id, "channel": "daily_dp", "via": item["via"],
                 "scores": {"sim": item["s"], "card": item["s_card"], "event": item["s_use"],
                            **{f"compatibility_{key}": val for key, val in item.get("compatibility", {}).items()}},
-                "rank": item["rank"], "threshold": _GUIDANCE_COS_GATE_DAILY,
+                "rank": item["rank"], "threshold": item.get("threshold"),
                 "reason": "daily_vector_gate",
             })
         lines.append(
@@ -1214,14 +1201,13 @@ def _guidance_recall(
         sys.path.insert(0, str(mdir))
     from monthly_actions import (
         _ACK_RE,
+        _FIELD_FLOOR,
         _PILE_SHORT_CHARS, _PILE_GAP_S, _PILE_MAX_TURNS,
         _GUIDANCE_KIND_FLOOR,
         _GUIDANCE_KIND_SHARE,
         format_guidance_hits,
         rank_monthly_guidance,
     )
-
-    from monthly_actions import _GUIDANCE_COS_GATE
     trace = trace if trace is not None else {}
     stages = trace.setdefault("stages_ms", {})
     trace.update(selected=[], outcome="miss", reason="no_qualifying_card")
@@ -1419,8 +1405,18 @@ def _guidance_recall(
                         score = _cosine(vector, embedding)
                         if math.isfinite(score):
                             scores[field] = round(float(score), 6)
+        if reason == "eligible" and scores:
+            populated = [
+                float(scores[field])
+                for field in _CONTEXT_FIELDS
+                if field in scores
+                and isinstance(scores[field], (int, float))
+                and not isinstance(scores[field], bool)
+            ]
+            if populated and any(value < _FIELD_FLOOR for value in populated):
+                reason = "field_floor"
         if reason == "eligible" and field_ready and not any(field in scores for field in _CONTEXT_FIELDS):
-            reason = "scope_vector_unavailable"
+            reason = "no_comparable_field"
         reported = dict(scores)
         weights = scope_state.get("weights")
         if reason == "eligible" and weights:
@@ -1699,7 +1695,7 @@ def _guidance_recall(
             "reason": "contextual_followup" if contextual or h.get("turns") else "monthly_gate",
             "scores": {**{key: h.get(key) for key in ("sim", "s_trig", "s_view", "s_use")},
                        **{f"compatibility_{key}": value for key, value in h.get("compatibility", {}).items()}},
-            "rank": h["rank"], "threshold": _GUIDANCE_COS_GATE,
+            "rank": h["rank"], "threshold": h.get("threshold"),
         } for h in hits])
         return format_guidance_hits(hits)
     if not field_ready and not trace.get("fallback_reason"):
