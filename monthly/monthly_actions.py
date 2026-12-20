@@ -60,7 +60,7 @@ _PILE_EPS_BITS = 0.15
 _PILE_GAP_S = 600
 _PILE_MAX_TURNS = 6
 _PILE_TAU = 0.03
-_GUIDANCE_KIND_SHARE = 6
+_GUIDANCE_KIND_SHARE = 8
 _GUIDANCE_KIND_FLOOR = 2
 _GUIDANCE_TIE_EPS = 0.01
 _BAND_DECISIONS = 4
@@ -429,8 +429,10 @@ def rank_monthly_guidance(
     Prefetch can supply a resolved empty mean so a cold cache is not read again.
 
     Decisions that merely pass the gate must not fill the block and hide a procedure
-    for this message. Each kind keeps up to half the slots, and a kind with fewer
-    than two passing rows is topped up from below the gate so it is not absent.
+    for this message. Each kind keeps at most eight rows and at most half the
+    caller's limit, so a sixteen-card tool request is eight decisions and eight
+    procedures. A kind with fewer than two passing rows is topped up from below
+    the gate so it is not absent.
     A procedure also carries its solution vector and a decision its context vector.
     The card score is the best of the index, that view, and the usage centroid, so
     a fix can admit a card whose trigger does not resemble the line. Usage is the

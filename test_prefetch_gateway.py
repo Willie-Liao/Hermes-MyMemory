@@ -19,7 +19,7 @@ def test_reshape_does_not_consume_prefetch_budget():
 
 
 def test_prefetch_stamps_each_guidance_id_once_per_session(tmp_path, monkeypatch):
-    """Prefetch must not write; the post-turn stamp counts an id once per session."""
+    """Prefetch must not retrieve guidance; the explicit tool queues one stamp per session."""
     import sys
     import types
     from pathlib import Path
@@ -49,53 +49,79 @@ def test_prefetch_stamps_each_guidance_id_once_per_session(tmp_path, monkeypatch
         "body\n",
         encoding="utf-8",
     )
+    import json
+
     import MyMemory.provider as provider
 
     monkeypatch.setattr(provider.digest, "on_pre_llm_call", lambda **_k: None)
     monkeypatch.setattr(provider.weekly, "on_pre_llm_call", lambda **_k: None)
     monkeypatch.setattr(provider.digest, "on_agent_end", lambda *_a, **_k: None)
-    guided = f"## Memory / recall  channel=monthly_guidance\n- preference {mem_id}  context=-  text  strength=0.00\n"
+    called: list[str] = []
     monkeypatch.setattr(
         "recall.tools.recall_memory",
-        lambda *_a, **_k: guided,
+        lambda *_a, **_k: called.append("recall") or "",
     )
+    guided = json.dumps({
+        "cards": [{"id": mem_id, "kind": "decision", "text": "send the weekly file"}],
+        "uncertainty": "ask the user whether to use it",
+    })
+    monkeypatch.setattr("recall.tools.monthly_guidance", lambda *_a, **_k: guided)
     host = provider.MyMemoryProvider()
-    import json
-    host.prefetch("send the file", session_id="sess-1")
+    assert mem_id not in host.prefetch("send the file", session_id="sess-1")
+    assert called == []
     ledger = tmp_path / "metrics" / "llm-usage.jsonl"
     row = json.loads(ledger.read_text().splitlines()[-1])
     trace = row["retrieval"]
     assert trace["session_id"] == "sess-1" and trace["trace_id"]
-    assert set(trace["stages_ms"]) >= {"digest", "weekly", "recall"}
+    assert trace["mode"] == "prefetch"
+    assert set(trace["stages_ms"]) >= {"digest", "weekly"}
     assert "send the file" not in json.dumps(row)
     text = daily.joinpath("2026-08-09.md").read_text(encoding="utf-8")
     assert "recall_n" not in text
+    host.sync_turn("send the file", "done", session_id="sess-1")
+    assert host._stamp_thread is None
+    host.handle_tool_call(
+        "mymemory_monthly_guidance",
+        {"query": "send the file"},
+        session_id="sess-1",
+    )
     host.sync_turn("send the file", "done", session_id="sess-1")
     assert host._stamp_thread is not None
     host._stamp_thread.join(timeout=2)
     text = daily.joinpath("2026-08-09.md").read_text(encoding="utf-8")
     assert "recall_n: 1" in text
-    host.prefetch("send the file", session_id="sess-1")
     host.sync_turn("send the file", "done", session_id="sess-1")
     if host._stamp_thread is not None:
         host._stamp_thread.join(timeout=2)
     text = daily.joinpath("2026-08-09.md").read_text(encoding="utf-8")
     assert "recall_n: 1" in text
-    host.prefetch("send the file", session_id="sess-2")
+    host.handle_tool_call(
+        "mymemory_monthly_guidance",
+        {"query": "send the file"},
+        session_id="sess-2",
+    )
     host.sync_turn("send the file", "again", session_id="sess-2")
     host._stamp_thread.join(timeout=2)
     text = daily.joinpath("2026-08-09.md").read_text(encoding="utf-8")
     assert "recall_n: 2" in text
 
-    from unittest.mock import Mock
-    monkeypatch.setattr("recall.tools.recall_memory", Mock(side_effect=ValueError("sensitive message")))
-    assert host.prefetch("private question", session_id="sess-3") == ""
+    def boom(*_a, **_k):
+        raise ValueError("sensitive message")
+
+    monkeypatch.setattr("recall.tools.monthly_guidance", boom)
+    failed = host.handle_tool_call(
+        "mymemory_monthly_guidance",
+        {"query": "private question"},
+        session_id="sess-3",
+    )
+    assert "sensitive message" not in failed
+    assert json.loads(failed)["reranker_status"] == "unavailable"
+    assert json.loads(failed)["cards"] == []
+    host.prefetch("private question", session_id="sess-3")
     last = ledger.read_text().splitlines()[-1]
-    assert json.loads(last)["retrieval"]["outcome"] == "error"
     assert "private question" not in last and "sensitive message" not in last
-    monkeypatch.setattr("recall.tools.recall_memory", Mock(return_value=guided))
-    monkeypatch.setattr("MyMemory.worker_llm.record_worker_usage", Mock(side_effect=OSError()))
-    assert mem_id in host.prefetch("send the file", session_id="sess-4")
+    monkeypatch.setattr("MyMemory.worker_llm.record_worker_usage", lambda *_a, **_k: (_ for _ in ()).throw(OSError()))
+    assert mem_id not in host.prefetch("send the file", session_id="sess-4")
 
 
 def _provider(monkeypatch, tmp_path):
@@ -123,13 +149,13 @@ def _provider(monkeypatch, tmp_path):
 
 
 def test_prefetch_passes_history_newest_first_and_seeds_once(tmp_path, monkeypatch):
-    """A short line seeds earlier user rows once, newest first, and an ack is not stored."""
+    """A short line seeds earlier user rows once, and prefetch does not call guidance."""
     provider = _provider(monkeypatch, tmp_path)
     seen: list = []
 
-    def fake(q, **kwargs):
-        seen.append((q, kwargs.get("history")))
-        return "## Memory / recall  channel=miss  q=x\n"
+    def fake(*_a, **_k):
+        seen.append("recall")
+        return ""
 
     monkeypatch.setattr("recall.tools.recall_memory", fake)
     fetches = {"n": 0}
@@ -146,10 +172,14 @@ def test_prefetch_passes_history_newest_first_and_seeds_once(tmp_path, monkeypat
     host = provider.MyMemoryProvider()
     host.prefetch("发给我", session_id="sess")
     assert fetches["n"] == 1
-    assert seen[0][1] == [(200.0, "newer wechat note"), (100.0, "older weekly report")]
+    assert seen == []
+    history = host._history_for("sess", "再发")
+    assert history[0][1] == "发给我"
+    assert (200.0, "newer wechat note") in history
+    assert (100.0, "older weekly report") in history
     host.prefetch("再发", session_id="sess")
     assert fetches["n"] == 1
-    assert seen[1][1][0][1] == "发给我"
+    assert host._history_for("sess", "next")[0][1] == "再发"
     host.prefetch("哈哈", session_id="sess")
     assert all(line != "哈哈" for _ts, line in host._user_turns["sess"])
 
@@ -157,10 +187,7 @@ def test_prefetch_passes_history_newest_first_and_seeds_once(tmp_path, monkeypat
 def test_prefetch_seeds_only_a_short_line(tmp_path, monkeypatch):
     """A long line must not read state.db, because it does not need earlier lines."""
     provider = _provider(monkeypatch, tmp_path)
-    monkeypatch.setattr(
-        "recall.tools.recall_memory",
-        lambda *_a, **_k: "## Memory / recall  channel=miss  q=x\n",
-    )
+    monkeypatch.setattr("recall.tools.recall_memory", lambda *_a, **_k: "")
     fetches = {"n": 0}
     monkeypatch.setattr(
         provider.digest,

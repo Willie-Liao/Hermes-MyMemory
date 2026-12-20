@@ -42,7 +42,7 @@ from .weekly import weekly_tools
 _SKIP_WRITE_CONTEXTS = frozenset({"cron", "subagent", "flush"})
 _BOOTSTRAPPED = False
 
-from recall.tools import RECALL_TRIGGER  # noqa: E402
+from recall.tools import GUIDANCE_TASK_RULE, GUIDANCE_UNCERTAINTY, RECALL_TRIGGER  # noqa: E402
 
 # Why: a band rule the agent cannot map to a visible header is never applied.
 # Every band is named by its printed header (which also carries its recall
@@ -52,6 +52,7 @@ from recall.tools import RECALL_TRIGGER  # noqa: E402
 # wins over the earlier skip and refetches facts a wrap line already states.
 _SYSTEM_PROMPT_BLOCK = (
     RECALL_TRIGGER + "\n"
+    + GUIDANCE_TASK_RULE + "\n"
     "Interpret follow-ups like 跟昨天一样 in context. Apply preferences and procedures "
     "only when relevant; current instructions take precedence. They are not evidence "
     "that an event occurred. Use an authoritative source for current data such as a "
@@ -221,30 +222,20 @@ class MyMemoryProvider(MemoryProvider):
                 if text:
                     parts.append(text)
         q = str(query or "").strip()
-        from recall.tools import _MEM_ID_RE, recall_memory
-
-        # Stage 3: recall_memory
-        t0_recall = time.perf_counter()
+        # Monthly guidance is an explicit tool. Seeding the turn buffer here keeps
+        # a later tool call able to see this line without injecting cards now.
         trace = {
-            "trace_id": uuid.uuid4().hex, "session_id": sid, "mode": "guidance",
-            "outcome": "skipped", "reason": "direct_id" if q else "empty",
-            "stages_ms": {}, "selected": [],
+            "trace_id": uuid.uuid4().hex,
+            "session_id": sid,
+            "mode": "prefetch",
+            "outcome": "facts",
+            "reason": "guidance_not_prefetched",
+            "stages_ms": {},
+            "selected": [],
         }
-        history = self._history_for(sid, q)
-        if q and not _MEM_ID_RE.search(q):
-            try:
-                root = Path(digest.get_hermes_home()) / "memories" / "staging"
-                guided = recall_memory(q, staging=root, mode="guidance", history=history, _trace=trace)
-                head = (guided or "").split("\n", 1)[0]
-                if guided.strip() and "channel=miss" not in head:
-                    parts.append(guided.strip())
-                    self._guidance_pending.setdefault(sid, set()).update(
-                        _MEM_ID_RE.findall(guided)
-                    )
-            except Exception:
-                trace.update(outcome="error", reason="guidance_failed", selected=[])
+        self._history_for(sid, q)
         self._record_turn(sid, q)
-        t_recall = time.perf_counter() - t0_recall
+        t_recall = 0.0
 
         joined = "\n\n".join(parts)
         if "<memory-context>" in joined:
@@ -440,6 +431,33 @@ class MyMemoryProvider(MemoryProvider):
                 },
             },
             {
+                "name": "mymemory_monthly_guidance",
+                "description": (
+                    "Required before you act on a task. When the user asks you to do, "
+                    "draft, change, send, plan, decide, or otherwise perform a task, "
+                    "call mymemory_monthly_guidance before acting whenever that task "
+                    "could depend on a past decision, preference, workflow, constraint, "
+                    "exception, or procedure. Call it even when you are uncertain whether "
+                    "any past guidance applies; an empty result means none applies. "
+                    "Do not call it merely to answer a factual question. "
+                    "After it returns a procedure or decision, follow that card only when "
+                    "it clearly applies. If you are uncertain whether to use a procedure "
+                    "or decision, say that monthly guidance retrieved it, state the "
+                    "specific uncertainty, and ask the user whether to use it before "
+                    "following it or completing the task."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {
+                            "type": "string",
+                            "description": "The task the user asked you to perform.",
+                        }
+                    },
+                    "required": ["query"],
+                },
+            },
+            {
                 "name": "mymemory_monthly",
                 "description": (
                     "Monthly guidance: update, show, or suggest. "
@@ -521,6 +539,41 @@ class MyMemoryProvider(MemoryProvider):
                 {"ok": True, "text": handle_monthly(raw)},
                 ensure_ascii=False,
             )
+        if tool_name == "mymemory_monthly_guidance":
+            from recall.tools import _MEM_ID_RE, monthly_guidance
+
+            sid = str(kwargs.get("session_id") or self._session_id or "")
+            q = str((args or {}).get("query") or "").strip()
+            history = self._history_for(sid, q)
+            root = Path(digest.get_hermes_home()) / "memories" / "staging"
+            try:
+                text = monthly_guidance(q, staging=root, history=history, session_id=sid)
+            except Exception:
+                text = json.dumps(
+                    {
+                        "query": q,
+                        "rewrite": q,
+                        "shortlist_counts": {"decision": 0, "procedure": 0, "total": 0},
+                        "reranker_status": "unavailable",
+                        "profile_status": "unavailable",
+                        "cutoff": {"reason": "unavailable"},
+                        "selected_count": 0,
+                        "cards": [],
+                        "uncertainty": GUIDANCE_UNCERTAINTY,
+                        "timings_ms": {},
+                        "note": "A retrieved card is not proof that an event happened.",
+                    },
+                    ensure_ascii=False,
+                )
+            ordered: list[str] = []
+            for match in _MEM_ID_RE.findall(text or ""):
+                mem_id = match if isinstance(match, str) else match[0]
+                if not str(mem_id).startswith("mem-") or mem_id in ordered:
+                    continue
+                ordered.append(mem_id)
+            if sid and ordered:
+                self._guidance_pending.setdefault(sid, set()).update(ordered)
+            return text
         raise NotImplementedError(f"Provider {self.name} does not handle tool {tool_name}")
 
     def shutdown(self) -> None:

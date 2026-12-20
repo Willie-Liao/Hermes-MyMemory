@@ -2468,3 +2468,259 @@ def test_history_decision_matches_the_pile_stops():
     kind, used = _history_decision(flat, labels, floor=0.85, margin=0.10, eps=0.15, gate=0.92, positive=True)
     assert kind == "miss" and used == 2
 
+
+def test_guidance_cutoff_keeps_only_scores_above_mean_plus_two_std():
+    """One global cutoff drops a flat set and a score that only ties the bar."""
+    from recall.tools import guidance_score_cutoff
+
+    kept, stats = guidance_score_cutoff([0, 0, 0, 0, 0, 10])
+    assert kept == [5]
+    assert stats["reason"] == "mean_plus_two_std"
+    assert stats["cutoff"] > 0
+    flat, flat_stats = guidance_score_cutoff([2, 2, 2])
+    assert flat == []
+    assert flat_stats["reason"] == "zero_variance"
+
+
+def test_rerank_background_keeps_unknown_fields_null():
+    """A missing compatibility fact must not become a constraint for the reranker."""
+    from recall.tools import guidance_rerank_background
+
+    text = guidance_rerank_background(
+        "send the file",
+        {
+            "task": "send",
+            "audience": None,
+            "situation": "any",
+            "intent": "",
+            "constraints": [],
+            "exclusions": None,
+            "extra": "ignore me",
+        },
+    )
+    payload = json.loads(text.split("compatibility: ", 1)[1])
+    assert payload["task"] == "send"
+    assert payload["audience"] is None
+    assert payload["situation"] is None
+    assert payload["intent"] is None
+    assert payload["constraints"] == []
+    assert payload["exclusions"] == []
+    assert "extra" not in payload
+
+
+def test_explicit_guidance_waits_long_enough_for_the_profile(tmp_path, monkeypatch):
+    """A tool call must not discard the compatibility model after embedding uses the old 7s budget."""
+    import sys
+
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "monthly"))
+    seen = {}
+
+    def oneshot(*_args, **kwargs):
+        seen["timeout"] = kwargs.get("timeout_s")
+        return {"failed": True, "llm_issue": "stopped"}
+
+    monkeypatch.setattr("worker_llm._guidance_mode", lambda: "structured")
+    monkeypatch.setattr("worker_llm._plugin_worker_runtime", lambda *_a, **_k: {"model": "guidance-test"})
+    monkeypatch.setattr("worker_llm.run_worker_llm_oneshot", oneshot)
+    monkeypatch.setattr("recall.tools.embed_enabled", lambda *_a, **_k: True)
+    monkeypatch.setattr("recall.embed._encode_texts", lambda texts: [[1.0, 0.0]] * len(texts))
+    monkeypatch.setattr("recall.embed_cache.load_cache", lambda: {})
+    monkeypatch.setattr("recall.embed_cache._load_meta", lambda: {})
+    monkeypatch.setattr("recall.embed_cache.mean_direction", lambda *a, **k: None)
+    monkeypatch.setattr("monthly_actions.rank_monthly_guidance", lambda *_a, **_k: [])
+    from recall.tools import monthly_guidance
+
+    payload = json.loads(monthly_guidance("draft the parent note", staging=tmp_path, session_id="sess-profile"))
+    assert seen["timeout"] >= 25
+    assert payload["profile_status"] != "timeout"
+
+
+def test_capture_asks_for_sixteen_and_skips_daily_fallback(tmp_path, monkeypatch):
+    """The explicit tool widens the monthly shortlist and does not fill it from daily cards."""
+    import sys
+
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "monthly"))
+    seen = {}
+
+    def rank(*_args, **kwargs):
+        seen["limit"] = kwargs.get("limit")
+        return []
+
+    monkeypatch.setattr("monthly_actions.rank_monthly_guidance", rank)
+    monkeypatch.setattr("recall.tools.embed_enabled", lambda *_a, **_k: False)
+    monkeypatch.setattr("worker_llm._guidance_mode", lambda: "")
+    from recall.tools import _guidance_recall
+
+    capture: dict = {}
+    text = _guidance_recall(
+        "draft the parent note",
+        k=8,
+        staging=tmp_path,
+        store=BlockIndex(tmp_path),
+        capture=capture,
+    )
+    assert text == ""
+    assert seen["limit"] == 16
+    assert capture["hits"] == []
+
+
+def test_monthly_guidance_returns_the_card_above_the_global_cutoff(tmp_path, monkeypatch):
+    """Compatibility text reaches the reranker, and only the separated card comes back."""
+    import sys
+    from types import SimpleNamespace
+
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "monthly"))
+    hits = []
+    for index in range(6):
+        hits.append({
+            "kind": "decision" if index < 3 else "procedure",
+            "row": SimpleNamespace(
+                id=f"mem-2026-08-key-decision-{index}",
+                text=f"rule {index}",
+                context="planning",
+                exceptions="",
+                trigger="task",
+                solution=f"step {index}",
+                obstacles=(),
+            ),
+            "via": "index",
+            "compatibility": {"task": 0.9},
+        })
+
+    def rank(*_args, **kwargs):
+        assert kwargs["limit"] == 16
+        return hits
+
+    monkeypatch.setattr("monthly_actions.rank_monthly_guidance", rank)
+    monkeypatch.setattr("recall.tools.embed_enabled", lambda *_a, **_k: False)
+    monkeypatch.setattr("worker_llm._guidance_mode", lambda: "")
+    seen = {}
+
+    def score(pairs, **_kwargs):
+        seen["background"] = pairs[0][0]
+        return [0, 0, 0, 0, 0, 10]
+
+    monkeypatch.setattr("recall.tools.score_guidance_pairs", score)
+    from recall.tools import monthly_guidance
+
+    payload = json.loads(monthly_guidance(
+        "draft the parent note",
+        staging=tmp_path,
+        history=[(1.0, "earlier parent note")],
+    ))
+    assert payload["reranker_status"] == "ok"
+    assert [card["id"] for card in payload["cards"]] == ["mem-2026-08-key-decision-5"]
+    assert payload["cards"][0]["kind"] == "procedure"
+    assert payload["cards"][0]["embedding_rank"] == 6
+    assert payload["shortlist_counts"] == {"decision": 3, "procedure": 3, "total": 6}
+    assert "compatibility:" in seen["background"]
+    assert "ask whether to use it" in payload["uncertainty"]
+    assert payload["timings_ms"]["rerank"] >= 0
+    assert "not proof" in payload["note"]
+
+
+def test_monthly_guidance_fail_open_when_the_reranker_is_unavailable(tmp_path, monkeypatch):
+    """A missing reranker returns no cards instead of injecting the embedding shortlist."""
+    import sys
+    from types import SimpleNamespace
+
+    from recall.embed import GuidanceRerankError
+
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "monthly"))
+    monkeypatch.setattr("recall.tools.embed_enabled", lambda *_a, **_k: False)
+    monkeypatch.setattr("worker_llm._guidance_mode", lambda: "")
+    monkeypatch.setattr(
+        "monthly_actions.rank_monthly_guidance",
+        lambda *_a, **_k: [{
+            "kind": "decision",
+            "row": SimpleNamespace(id="mem-kept", text="rule", context="", exceptions=""),
+            "via": "index",
+        }],
+    )
+
+    def boom(*_args, **_kwargs):
+        raise GuidanceRerankError("unavailable", "missing")
+
+    monkeypatch.setattr("recall.tools.score_guidance_pairs", boom)
+    from recall.tools import monthly_guidance
+
+    payload = json.loads(monthly_guidance("draft it", staging=tmp_path))
+    assert payload["reranker_status"] == "unavailable"
+    assert payload["cards"] == []
+    assert payload["cutoff"]["reason"] == "unavailable"
+
+
+def test_guidance_reranker_reuses_one_session_and_rejects_a_bad_batch(tmp_path, monkeypatch):
+    """The ONNX session loads once, batches stay bounded, and a bad logit fails open."""
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from recall.embed import reset_guidance_reranker, score_guidance_pairs
+
+    reset_guidance_reranker()
+    loads = {"tok": 0, "sess": 0}
+    batches: list[int] = []
+
+    class FakeTok:
+        def enable_truncation(self, **_kwargs):
+            return None
+
+        def enable_padding(self, **_kwargs):
+            return None
+
+        def encode_batch(self, pairs):
+            return [
+                SimpleNamespace(ids=[1, 2], attention_mask=[1, 1], type_ids=[0, 1])
+                for _pair in pairs
+            ]
+
+    class FakeSession:
+        def __init__(self, *_args, **_kwargs):
+            loads["sess"] += 1
+
+        def get_inputs(self):
+            return [
+                SimpleNamespace(name=name)
+                for name in ("input_ids", "attention_mask", "token_type_ids")
+            ]
+
+        def run(self, _unused, feeds):
+            count = len(feeds["input_ids"])
+            batches.append(count)
+            return [np.asarray([[0.2]] * count)]
+
+    def from_file(_path):
+        loads["tok"] += 1
+        return FakeTok()
+
+    model = tmp_path / "model.onnx"
+    model.write_bytes(b"not-a-real-model")
+    (tmp_path / "tokenizer.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("MYMEMORY_BGE_RERANKER", str(tmp_path))
+    monkeypatch.setattr("tokenizers.Tokenizer.from_file", from_file)
+    monkeypatch.setattr("onnxruntime.InferenceSession", FakeSession)
+    scores = score_guidance_pairs([("q", "a")])
+    again = score_guidance_pairs([("q", str(i)) for i in range(5)], batch_size=2)
+    assert scores == [0.2]
+    assert again == [0.2, 0.2, 0.2, 0.2, 0.2]
+    assert batches == [1, 2, 2, 1]
+    assert loads == {"tok": 1, "sess": 1}
+
+    class BadSession(FakeSession):
+        def __init__(self, *_args, **_kwargs):
+            return None
+
+        def run(self, _unused, feeds):
+            return [np.asarray([[0.2], [0.3]])]
+
+    reset_guidance_reranker()
+    monkeypatch.setattr("onnxruntime.InferenceSession", BadSession)
+    try:
+        score_guidance_pairs([("q", "only")])
+        raised = False
+    except Exception as exc:
+        raised = getattr(exc, "status", "") == "malformed"
+    assert raised
+    reset_guidance_reranker()
+

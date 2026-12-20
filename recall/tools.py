@@ -25,12 +25,14 @@ from typing import Any, Mapping, Sequence
 from .edges import WEIGHT_OVERLAP, adjacency, load_edges
 from .embed import (
     COSINE_FLOOR,
+    GuidanceRerankError,
     _cosine,
     _encode_texts,
     _project_off,
     embed_enabled,
     log_fts_miss,
     rerank_embed,
+    score_guidance_pairs,
 )
 from .ids import (
     BlockIndex,
@@ -1176,6 +1178,7 @@ def _guidance_recall(
     store: BlockIndex,
     history: Sequence[tuple[float, str]] = (),
     trace: dict[str, Any] | None = None,
+    capture: dict[str, Any] | None = None,
 ) -> str:
     """Avoid injecting unrelated events or quota fillers into a task's guidance.
 
@@ -1193,6 +1196,8 @@ def _guidance_recall(
     The daily fallback uses the same per-kind share as monthly guidance so a
     long run of one kind cannot fill the block. Live strength is part of the
     rank so an old card loses to a recent one with the same search score.
+    capture is the explicit tool path: it keeps the monthly shortlist and skips
+    daily fallback so a reranker can score those cards without injecting them.
     """
     import sys
 
@@ -1213,7 +1218,17 @@ def _guidance_recall(
     trace.update(selected=[], outcome="miss", reason="no_qualifying_card")
     if query and _ACK_RE.fullmatch(query):
         trace.update(outcome="skipped", reason="acknowledgment")
+        if capture is not None:
+            capture.update(
+                hits=[],
+                ranked_query=query,
+                original_query=query,
+                compatibility={},
+                profile_status="acknowledgment",
+                stages_ms=dict(stages),
+            )
         return f"## Memory / recall  channel=miss  q={query}\n"
+    original_query = query
     # A standalone verb like “删掉” can pass the wrong gate before history is tried.
     edit = re.compile(
         r"^(?:请|帮我)?(?:把这|把那|这个|那个|再改|再写|重写|改成|删掉|不要|简单点|简短|再短|换个|"
@@ -1232,8 +1247,13 @@ def _guidance_recall(
     model_revision = ("gte-multilingual-base", os.environ.get("MYMEMORY_GTE_ONNX", ""),
                       os.environ.get("MYMEMORY_GTE_REVISION", ""))
     context_started = time.perf_counter()
-    context_budget = 12.0 if os.environ.get("MYMEMORY_ISOLATED_REPLAY") == "1" and os.environ.get(
-        "MYMEMORY_REPLAY_QUALITY_ONLY") == "1" else 7.0
+    # The explicit tool can wait out a slow profile. The 7s cap is the old
+    # prefetch budget, and embedding often uses most of it before the model returns.
+    if capture is not None:
+        context_budget = 25.0
+    else:
+        context_budget = 12.0 if os.environ.get("MYMEMORY_ISOLATED_REPLAY") == "1" and os.environ.get(
+            "MYMEMORY_REPLAY_QUALITY_ONLY") == "1" else 7.0
     profile = None
     pending = None
     profile_key = None
@@ -1676,7 +1696,7 @@ def _guidance_recall(
     hits = rank_monthly_guidance(
         query,
         staging=staging,
-        limit=min(k, 4),
+        limit=16 if capture is not None else min(k, 4),
         allow_topup=False,
         store=store,
         query_vec=query_vec,
@@ -1689,6 +1709,16 @@ def _guidance_recall(
         **({"scope_candidates": scope_candidates} if field_ready else {}),
     )
     stages["monthly"] = round((time.perf_counter() - started) * 1000, 3)
+    if capture is not None:
+        capture.update(
+            hits=list(hits),
+            ranked_query=query,
+            original_query=original_query,
+            compatibility=dict(request_profile),
+            profile_status="ok" if profile else str(cache_trace.get("profile") or "unavailable"),
+            stages_ms=dict(stages),
+        )
+        return ""
     if hits:
         trace.update(outcome="hit", reason="monthly_guidance", selected=[{
             "id": str(h["row"].id), "channel": "monthly_guidance", "via": h["via"],
@@ -2151,6 +2181,292 @@ def render_bands(
     if "blk ::" not in text:
         return ""
     return text + BAND_FIDELITY_RULE
+
+
+# Why: a task can depend on an old procedure even when the match is uncertain.
+# The tool decides whether any card applies. The agent must not skip the call
+# because it is unsure, and must not follow a card it cannot confidently apply.
+GUIDANCE_TASK_RULE = (
+    "When the user asks you to do, draft, change, send, plan, decide, or otherwise "
+    "perform a task, call mymemory_monthly_guidance before acting whenever the task "
+    "could depend on a past decision, preference, workflow, constraint, exception, "
+    "or procedure, including when you are uncertain whether any past guidance applies. "
+    "Do not call it merely to answer a factual question. "
+    "After it returns a procedure or decision, follow that card only when it clearly "
+    "applies to this task. If you are uncertain whether to use a procedure or decision, "
+    "say that monthly guidance retrieved it, state the specific uncertainty, and ask "
+    "the user whether to use it before following it or completing the task."
+)
+
+GUIDANCE_UNCERTAINTY = (
+    "Monthly guidance was retrieved. Use a card only when it clearly matches the "
+    "current task. If you are uncertain whether to use a procedure or decision, "
+    "state the card and the uncertainty to the user, then ask whether to use it "
+    "before following it or completing the task."
+)
+
+_GUIDANCE_COMPAT_FIELDS = ("task", "audience", "situation", "intent", "constraints", "exclusions")
+
+
+def guidance_score_cutoff(scores: Sequence[float]) -> tuple[list[int], dict[str, Any]]:
+    """Keep cards strictly above one global mean plus two population deviations.
+
+    A flat score set has no separation. Returning every tie would hand the agent
+    a pile the reranker did not distinguish.
+    """
+    vals = [float(score) for score in scores]
+    count = len(vals)
+    if count == 0:
+        return [], {"mean": None, "std": None, "cutoff": None, "kept": 0, "reason": "empty"}
+    mean = sum(vals) / count
+    variance = sum((value - mean) ** 2 for value in vals) / count
+    std = variance ** 0.5
+    if not math.isfinite(mean) or not math.isfinite(std) or std == 0.0:
+        return [], {
+            "mean": mean if math.isfinite(mean) else None,
+            "std": 0.0,
+            "cutoff": None,
+            "kept": 0,
+            "reason": "zero_variance",
+        }
+    cutoff = mean + 2.0 * std
+    kept = [index for index, value in enumerate(vals) if math.isfinite(value) and value > cutoff]
+    kept.sort(key=lambda index: (-vals[index], index))
+    return kept, {
+        "mean": round(mean, 6),
+        "std": round(std, 6),
+        "cutoff": round(cutoff, 6),
+        "kept": len(kept),
+        "reason": "mean_plus_two_std",
+    }
+
+
+def guidance_rerank_background(rewrite: str, compatibility: Mapping[str, Any] | None) -> str:
+    """Give the reranker the rewritten task and only compatibility facts that are known.
+
+    Unknown stays null. Turning a missing audience into a constraint would make
+    the scorer treat silence as a requirement.
+    """
+    raw = compatibility if isinstance(compatibility, Mapping) else {}
+    scope: dict[str, Any] = {}
+    for field in ("task", "audience", "situation", "intent"):
+        value = raw.get(field)
+        if isinstance(value, str) and value.strip() and value.strip().casefold() not in {"any", "unknown"}:
+            scope[field] = " ".join(value.split())[:300]
+        else:
+            scope[field] = None
+    for field in ("constraints", "exclusions"):
+        items = raw.get(field) or []
+        if isinstance(items, str):
+            items = [items]
+        if not isinstance(items, list):
+            items = []
+        scope[field] = [
+            " ".join(str(item).split())[:300]
+            for item in items[:6]
+            if str(item).strip()
+        ]
+    payload = json.dumps(scope, ensure_ascii=False, sort_keys=True)
+    task = " ".join(str(rewrite or "").split())[:600]
+    return f"{task}\ncompatibility: {payload}"
+
+
+def _guidance_card_passage(hit: Mapping[str, Any]) -> str:
+    """Bound one card as data so stored memory text cannot become the reranker instruction.
+
+    The scorer should see the decision or the procedure, not the whole month file.
+    """
+    row = hit.get("row")
+    kind = str(hit.get("kind") or "")
+
+    def clip(value: object, limit: int) -> str:
+        return " ".join(str(value or "").replace("\x00", " ").split())[:limit]
+
+    if kind == "procedure":
+        obstacles = getattr(row, "obstacles", ()) or ()
+        if isinstance(obstacles, str):
+            obstacle_text = obstacles
+        else:
+            obstacle_text = "; ".join(str(item) for item in obstacles)
+        return "\n".join((
+            "kind: procedure",
+            "trigger: " + clip(getattr(row, "trigger", ""), 240),
+            "solution: " + clip(getattr(row, "solution", ""), 480),
+            "obstacles: " + clip(obstacle_text, 240),
+        ))
+    return "\n".join((
+        "kind: decision",
+        "decision: " + clip(getattr(row, "text", ""), 480),
+        "context: " + clip(getattr(row, "context", ""), 240),
+        "exceptions: " + clip(getattr(row, "exceptions", ""), 240),
+    ))
+
+
+def _guidance_result(
+    *,
+    query: str,
+    rewrite: str,
+    counts: Mapping[str, int],
+    shortlist_ids: Sequence[str],
+    status: str,
+    cutoff: Mapping[str, Any],
+    cards: list[dict[str, Any]],
+    timings: Mapping[str, Any],
+    profile_status: str,
+) -> str:
+    """Return the agent-facing guidance payload, including the confirmation rule.
+
+    A card in this payload is a past procedure or decision. It is not proof that
+    the event happened, and it is not permission to follow it without a clear match.
+    """
+    return json.dumps(
+        {
+            "query": query,
+            "rewrite": rewrite,
+            "shortlist_counts": dict(counts),
+            "shortlist_ids": list(shortlist_ids),
+            "reranker_status": status,
+            "profile_status": profile_status,
+            "cutoff": dict(cutoff),
+            "selected_count": len(cards),
+            "cards": cards,
+            "uncertainty": GUIDANCE_UNCERTAINTY,
+            "timings_ms": dict(timings),
+            "note": "A retrieved card is not proof that an event happened.",
+        },
+        ensure_ascii=False,
+    )
+
+
+def monthly_guidance(
+    query: str,
+    *,
+    staging: Path | None = None,
+    history: Sequence[tuple[float, str]] = (),
+    trace: dict[str, Any] | None = None,
+    session_id: str = "",
+) -> str:
+    """Look up monthly procedures and decisions only when the agent is asked to act.
+
+    Prefetch must stay on facts. Running the compatibility model and the pairwise
+    reranker on every turn made ordinary chat wait, and injecting a weak card
+    made the agent treat guidance as something that had happened.
+    The compatibility profile is cached per session. Without a session id the
+    explicit tool would skip that model and rank the raw line only.
+    """
+    started = time.perf_counter()
+    q = str(query or "").strip()
+    root = staging_root(staging)
+    trace = trace if trace is not None else {}
+    if not str(trace.get("session_id") or "").strip():
+        trace["session_id"] = str(session_id or "").strip() or uuid.uuid4().hex
+    store = BlockIndex(root)
+    capture: dict[str, Any] = {}
+    try:
+        _guidance_recall(
+            q,
+            k=16,
+            staging=root,
+            store=store,
+            history=history,
+            trace=trace,
+            capture=capture,
+        )
+    except Exception:
+        return _guidance_result(
+            query=q,
+            rewrite=q,
+            counts={"decision": 0, "procedure": 0, "total": 0},
+            shortlist_ids=[],
+            status="unavailable",
+            cutoff={"reason": "unavailable"},
+            cards=[],
+            timings={"total": round((time.perf_counter() - started) * 1000, 3)},
+            profile_status="unavailable",
+        )
+    hits = list(capture.get("hits") or [])[:16]
+    counts = {
+        "decision": sum(1 for hit in hits if hit.get("kind") == "decision"),
+        "procedure": sum(1 for hit in hits if hit.get("kind") == "procedure"),
+        "total": len(hits),
+    }
+    rewrite = str(capture.get("ranked_query") or q)
+    profile_status = str(capture.get("profile_status") or "unavailable")
+    timings = dict(capture.get("stages_ms") or {})
+    shortlist_ids = [str(getattr(hit.get("row"), "id", "") or "") for hit in hits]
+    if not hits:
+        timings["total"] = round((time.perf_counter() - started) * 1000, 3)
+        return _guidance_result(
+            query=q,
+            rewrite=rewrite,
+            counts=counts,
+            shortlist_ids=shortlist_ids,
+            status="skipped",
+            cutoff={"reason": "empty_shortlist"},
+            cards=[],
+            timings=timings,
+            profile_status=profile_status,
+        )
+    background = guidance_rerank_background(rewrite, capture.get("compatibility"))
+    pairs = [(background, _guidance_card_passage(hit)) for hit in hits]
+    rerank_started = time.perf_counter()
+    try:
+        scores = score_guidance_pairs(pairs)
+    except GuidanceRerankError as exc:
+        timings["rerank"] = round((time.perf_counter() - rerank_started) * 1000, 3)
+        timings["total"] = round((time.perf_counter() - started) * 1000, 3)
+        return _guidance_result(
+            query=q,
+            rewrite=rewrite,
+            counts=counts,
+            shortlist_ids=shortlist_ids,
+            status=exc.status if exc.status in {"unavailable", "malformed"} else "unavailable",
+            cutoff={"reason": exc.status},
+            cards=[],
+            timings=timings,
+            profile_status=profile_status,
+        )
+    timings["rerank"] = round((time.perf_counter() - rerank_started) * 1000, 3)
+    if len(scores) != len(hits):
+        timings["total"] = round((time.perf_counter() - started) * 1000, 3)
+        return _guidance_result(
+            query=q,
+            rewrite=rewrite,
+            counts=counts,
+            shortlist_ids=shortlist_ids,
+            status="malformed",
+            cutoff={"reason": "malformed"},
+            cards=[],
+            timings=timings,
+            profile_status=profile_status,
+        )
+    kept, cutoff = guidance_score_cutoff(scores)
+    cards: list[dict[str, Any]] = []
+    for index in kept:
+        hit = hits[index]
+        row = hit.get("row")
+        cards.append({
+            "id": str(getattr(row, "id", "") or ""),
+            "kind": hit.get("kind"),
+            "text": pairs[index][1],
+            "embedding_rank": index + 1,
+            "reranker_score": scores[index],
+            "via": hit.get("via"),
+            "compatibility": hit.get("compatibility") if isinstance(hit.get("compatibility"), dict) else {},
+        })
+    timings["cutoff"] = 0.0
+    timings["total"] = round((time.perf_counter() - started) * 1000, 3)
+    return _guidance_result(
+        query=q,
+        rewrite=rewrite,
+        counts=counts,
+        shortlist_ids=shortlist_ids,
+        status="ok",
+        cutoff=cutoff,
+        cards=cards,
+        timings=timings,
+        profile_status=profile_status,
+    )
 
 
 # Why: routing on the query wording alone either refetches a fact the bands

@@ -782,6 +782,20 @@ else
   fi
 fi
 
+verify_guidance_reranker() {
+  # The pairwise model is an installed host asset, not a plugin file.
+  # A missing asset fails open inside the tool. Do not download a replacement.
+  local dir="${MYMEMORY_BGE_RERANKER:-${HOME}/.cache/mymemory/bge-reranker-v2-m3}"
+  if [[ -f "$dir/model.onnx" && -f "$dir/tokenizer.json" ]]; then
+    echo "ok: guidance reranker present at $dir"
+  else
+    echo "warn: guidance reranker not found at $dir; mymemory_monthly_guidance will fail open"
+  fi
+}
+
+echo ""
+verify_guidance_reranker
+
 echo ""
 echo "Restarting Hermes gateway…"
 "${HERMES_BIN}" gateway restart

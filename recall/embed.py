@@ -432,6 +432,141 @@ def rerank_embed(
         return []
 
 
+_RERANK_SESSION: Any = None
+_RERANK_TOKENIZER: Any = None
+_RERANK_INPUTS: set[str] | None = None
+_RERANK_MAX_LENGTH = 256
+_RERANK_BATCH = 8
+
+
+class GuidanceRerankError(RuntimeError):
+    """The installed pairwise reranker could not score this shortlist.
+
+    The explicit guidance tool fails open on this error. A missing asset and a
+    logit that does not line up with the batch are different statuses, so a
+    cold host is not reported as a rejected card.
+    """
+
+    def __init__(self, status: str, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+def reset_guidance_reranker() -> None:
+    """Drop a cached session so a test cannot reuse another test's fake model.
+
+    The live process keeps the session. Tests share the interpreter, and a
+    leftover session would hide a missing-file failure.
+    """
+    global _RERANK_SESSION, _RERANK_TOKENIZER, _RERANK_INPUTS
+    _RERANK_SESSION = None
+    _RERANK_TOKENIZER = None
+    _RERANK_INPUTS = None
+
+
+def bge_reranker_dir() -> Path:
+    """Point at the reranker already installed for this host, not a new download.
+
+    A second model family would blow the memory budget that the 1.1 GB asset
+    was chosen to fit.
+    """
+    env = (os.environ.get("MYMEMORY_BGE_RERANKER") or "").strip()
+    if env:
+        return Path(env)
+    return Path.home() / ".cache" / "mymemory" / "bge-reranker-v2-m3"
+
+
+def _load_guidance_reranker() -> tuple[Any, Any, set[str]]:
+    """Load the BGE ONNX session once so a task turn does not reread the weights.
+
+    Import and first inference are the slow part. Later cards in the same
+    process must reuse this session.
+    """
+    global _RERANK_SESSION, _RERANK_TOKENIZER, _RERANK_INPUTS
+    if (
+        _RERANK_SESSION is not None
+        and _RERANK_TOKENIZER is not None
+        and _RERANK_INPUTS is not None
+    ):
+        return _RERANK_TOKENIZER, _RERANK_SESSION, _RERANK_INPUTS
+    root = bge_reranker_dir()
+    model = root / "model.onnx"
+    tokenizer = root / "tokenizer.json"
+    if not model.is_file() or not tokenizer.is_file():
+        raise GuidanceRerankError("unavailable", "reranker files missing")
+    try:
+        import onnxruntime as ort
+        from tokenizers import Tokenizer
+    except ImportError as exc:
+        raise GuidanceRerankError("unavailable", "reranker runtime missing") from exc
+    try:
+        tok = Tokenizer.from_file(str(tokenizer))
+        tok.enable_truncation(max_length=_RERANK_MAX_LENGTH)
+        tok.enable_padding(length=_RERANK_MAX_LENGTH)
+        options = ort.SessionOptions()
+        options.intra_op_num_threads = 2
+        session = ort.InferenceSession(
+            str(model),
+            sess_options=options,
+            providers=["CPUExecutionProvider"],
+        )
+    except GuidanceRerankError:
+        raise
+    except Exception as exc:
+        raise GuidanceRerankError("unavailable", "reranker failed to load") from exc
+    names = {item.name for item in session.get_inputs()}
+    _RERANK_TOKENIZER = tok
+    _RERANK_SESSION = session
+    _RERANK_INPUTS = names
+    return tok, session, names
+
+
+def score_guidance_pairs(
+    pairs: Sequence[tuple[str, str]],
+    *,
+    batch_size: int = _RERANK_BATCH,
+) -> list[float]:
+    """Score query/card pairs with the installed reranker and return one logit each.
+
+    Embedding cosine cannot read a compatibility note beside the card. This
+    scorer only orders applicability. It does not decide whether the agent
+    should follow the card, and it does not download weights.
+    """
+    rows = [(str(query or ""), str(doc or "")) for query, doc in pairs]
+    if not rows:
+        return []
+    tok, session, names = _load_guidance_reranker()
+    import numpy as np
+
+    width = max(1, int(batch_size))
+    scores: list[float] = []
+    for start in range(0, len(rows), width):
+        chunk = rows[start : start + width]
+        try:
+            encoded = tok.encode_batch(chunk)
+            feeds: dict[str, Any] = {}
+            if "input_ids" in names:
+                feeds["input_ids"] = np.asarray([row.ids for row in encoded], dtype=np.int64)
+            if "attention_mask" in names:
+                feeds["attention_mask"] = np.asarray(
+                    [row.attention_mask for row in encoded], dtype=np.int64
+                )
+            if "token_type_ids" in names:
+                feeds["token_type_ids"] = np.asarray(
+                    [row.type_ids for row in encoded], dtype=np.int64
+                )
+            logits = session.run(None, feeds)[0]
+            flat = [float(np.ravel(row)[0]) for row in logits]
+        except Exception as exc:
+            raise GuidanceRerankError("malformed", "reranker output could not be read") from exc
+        if len(flat) != len(chunk) or not all(map(np.isfinite, flat)):
+            raise GuidanceRerankError("malformed", "reranker logit count did not match the batch")
+        scores.extend(flat)
+    if len(scores) != len(rows):
+        raise GuidanceRerankError("malformed", "reranker logit count did not match the shortlist")
+    return scores
+
+
 def export_gte_int8(dest: Path | None = None) -> Path:
     """Mac-only: download GTE, write QInt8 ONNX + tokenizer next to it.
 

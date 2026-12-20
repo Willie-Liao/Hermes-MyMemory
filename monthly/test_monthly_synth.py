@@ -1886,6 +1886,49 @@ def test_guidance_default_limit_splits_four_and_four(tmp_path, monkeypatch):
     assert _counts(hits) == (4, 4)
 
 
+def test_guidance_limit_sixteen_keeps_eight_of_each_kind(tmp_path, monkeypatch):
+    """The explicit tool asks for sixteen so neither kind is capped at four."""
+    from monthly_actions import rank_monthly_guidance
+
+    specs = [_key_decision(i) for i in range(14)] + [_key_procedure(i, cosine=0.95) for i in range(10)]
+    _write_ranked_month(tmp_path, monkeypatch, specs)
+    hits = rank_monthly_guidance("zzzz guidance probe", staging=tmp_path, limit=16)
+    assert _counts(hits) == (8, 8)
+
+
+def test_explicit_tool_does_not_rerank_a_vetoed_card(tmp_path, monkeypatch):
+    """A contradiction leaves the shortlist before the pairwise reranker scores it."""
+    from dataclasses import replace
+
+    from recall.tools import monthly_guidance
+
+    kept = _key_decision(1, text="send the weekly file")[0]
+    blocked = replace(
+        _key_decision(2, text="mail the parents")[0],
+        compatibility={
+            "task": "mail",
+            "audience": "parents",
+            "situation": None,
+            "intent": None,
+            "constraints": [],
+            "exclusions": ["parents"],
+        },
+    )
+    _write_ranked_month(tmp_path, monkeypatch, [(kept, 0.99), (blocked, 0.99)])
+    monkeypatch.setattr("worker_llm._guidance_mode", lambda: "")
+    seen: list[str] = []
+
+    def score(pairs, **_kwargs):
+        seen.extend(doc for _query, doc in pairs)
+        return [float(index + 1) for index, _pair in enumerate(pairs)]
+
+    monkeypatch.setattr("recall.tools.score_guidance_pairs", score)
+    monthly_guidance("draft for parents", staging=tmp_path)
+    blob = "\n".join(seen)
+    assert "mail the parents" not in blob
+    assert "send the weekly file" in blob
+
+
 def test_guidance_tie_break_prefers_overlap_then_evidence_then_month(tmp_path, monkeypatch):
     from monthly_actions import rank_monthly_guidance
 

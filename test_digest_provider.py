@@ -618,6 +618,87 @@ def test_recall_tool_schema_exposes_optional_time_bounds():
     assert "that block's ISO start and end" not in schema["description"]
 
 
+def test_prefetch_keeps_fact_bands_and_skips_monthly_guidance(tmp_path, monkeypatch):
+    """Ordinary prefetch still returns digest and weekly, and does not call guidance."""
+    calls = []
+
+    def boom(*_args, **kwargs):
+        calls.append(kwargs.get("mode"))
+        raise AssertionError("prefetch must not call recall_memory")
+
+    monkeypatch.setattr(digest, "get_hermes_home", lambda: tmp_path)
+    monkeypatch.setattr(
+        digest,
+        "on_pre_llm_call",
+        lambda **_kwargs: {"context": "## Memory / recent days\nfact"},
+    )
+    from MyMemory.weekly import weekly
+
+    monkeypatch.setattr(
+        weekly,
+        "on_pre_llm_call",
+        lambda **_kwargs: {"context": "## Weekly Brief\nweek"},
+    )
+    monkeypatch.setattr("recall.tools.recall_memory", boom)
+    text = MyMemoryProvider().prefetch("please draft the parent note", session_id="s-guide")
+    assert calls == []
+    assert text.index("Memory / recent days") < text.index("Weekly Brief")
+    assert "monthly_guidance" not in text
+
+
+def test_monthly_guidance_schema_requires_the_task_and_a_confirmation():
+    """The schema and the standing prompt both require the call and a confirmation when unsure."""
+    schema = next(
+        row for row in MyMemoryProvider().get_tool_schemas()
+        if row["name"] == "mymemory_monthly_guidance"
+    )
+    description = schema["description"].casefold()
+    assert schema["parameters"]["required"] == ["query"]
+    assert "before acting" in description
+    assert "uncertain" in description
+    assert "ask the user" in description
+    prompt = MyMemoryProvider().system_prompt_block().casefold()
+    assert "mymemory_monthly_guidance" in prompt
+    assert "ask the user whether to use it" in prompt
+
+
+def test_handle_monthly_guidance_returns_the_tool_payload(monkeypatch, tmp_path):
+    """The provider passes session history through and returns the tool JSON unchanged."""
+    monkeypatch.setattr(digest, "get_hermes_home", lambda: tmp_path)
+    seen = {}
+
+    def fake(query, **kwargs):
+        seen["query"] = query
+        seen["history"] = kwargs.get("history")
+        seen["session_id"] = kwargs.get("session_id")
+        return json.dumps({
+            "query": query,
+            "shortlist_counts": {"decision": 1, "procedure": 1, "total": 2},
+            "reranker_status": "ok",
+            "cutoff": {"mean": 0.1, "std": 0.2, "cutoff": 0.5, "reason": "mean_plus_two_std"},
+            "cards": [{"id": "mem-2026-08-key-decision-1", "kind": "decision"}],
+            "uncertainty": "ask the user whether to use it",
+            "timings_ms": {"total": 1.0},
+        })
+
+    monkeypatch.setattr("recall.tools.monthly_guidance", fake)
+    provider = MyMemoryProvider()
+    provider._user_turns["s1"] = __import__("collections").deque([(1.0, "earlier line")], maxlen=5)
+    raw = provider.handle_tool_call(
+        "mymemory_monthly_guidance",
+        {"query": "draft the parent note"},
+        session_id="s1",
+    )
+    payload = json.loads(raw)
+    assert seen["query"] == "draft the parent note"
+    assert seen["history"][0][1] == "earlier line"
+    assert seen["session_id"] == "s1"
+    assert payload["reranker_status"] == "ok"
+    assert payload["shortlist_counts"]["total"] == 2
+    assert "ask the user whether to use it" in payload["uncertainty"]
+    assert "mymemory_monthly" in {row["name"] for row in provider.get_tool_schemas()}
+
+
 def test_provider_tool_schemas_include_monthly():
     names = {row["name"] for row in MyMemoryProvider().get_tool_schemas()}
     assert "mymemory_digest" in names
