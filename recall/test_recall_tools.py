@@ -115,6 +115,34 @@ def test_recall_typo_id_one_hex_off(staging):
     assert "channel=id" in text
 
 
+def test_id_channel_points_session_search_at_message_window(tmp_path):
+    """The opened card must carry session_id and the #start message id.
+
+    Without that line the agent only has a prose hint to call session_search
+    and has to re-read the daily file to find the window.
+    """
+    daily = tmp_path / "daily"
+    daily.mkdir()
+    (tmp_path / "weekly").mkdir()
+    (tmp_path / "monthly").mkdir()
+    mem_id = "mem-2026-12-16-event-aaaaaaaaaaaa"
+    (daily / "2026-12-16.md").write_text(
+        "---\n"
+        f"id: {mem_id}\n"
+        "type: event\n"
+        "entity: Show\n"
+        "confidence: high\n"
+        "status: candidate\n"
+        "sources: [session 20261128_085040_50405fc0#120635-120734]\n"
+        "---\n"
+        "Beginning: asked; Course: drafted; Outcome: saved.\n",
+        encoding="utf-8",
+    )
+    text = recall_memory(mem_id, staging=tmp_path)
+    assert "channel=id" in text
+    assert "session_search: session_id=20261128_085040_50405fc0 around_message_id=120635" in text
+
+
 def test_recall_channels(staging):
     fts = recall_memory("semicolon", staging=staging)
     assert "channel=fts5" in fts

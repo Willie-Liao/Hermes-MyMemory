@@ -392,6 +392,32 @@ def _week(rec: BlockRecord) -> str:
     return iso_week(rec.day)
 
 
+_SESSION_TAG_RE = re.compile(r"^(?:session:|session\s+)([^#\s]+)", re.IGNORECASE)
+_MESSAGE_RANGE_RE = re.compile(r"#(\d+)-(\d+)\s*$")
+
+
+def _session_search_line(rec: BlockRecord) -> str:
+    """Hand the last recall step the session id and message id already stored on the card.
+
+    The agent is told to use session_search for exact wording, but the opened
+    card omitted sources, so it had to open the daily file and re-find #start-end.
+    Parsed here, not via digest.digest_tools: under pytest that name is the
+    digest module, not the package, and the import fails closed.
+    """
+    raw = rec.parsed.get("sources") or []
+    tags = [raw] if isinstance(raw, str) else list(raw or [])
+    for tag in tags:
+        match = _SESSION_TAG_RE.match(str(tag).strip())
+        if not match:
+            continue
+        sid = match.group(1).strip()
+        span = _MESSAGE_RANGE_RE.search(str(tag).strip())
+        if span:
+            return f"session_search: session_id={sid} around_message_id={span.group(1)}"
+        return f"session_search: session_id={sid}"
+    return ""
+
+
 def format_id_block(rec: BlockRecord) -> str:
     """Paged-in daily YAML — Channel 1 returns the card, not a summary.
 
@@ -413,6 +439,9 @@ def format_id_block(rec: BlockRecord) -> str:
     reason = str(rec.parsed.get("rejected_reason") or "").strip()
     if reason:
         lines.append(f"rejected_reason: {reason}")
+    locator = _session_search_line(rec)
+    if locator:
+        lines.append(locator)
     lines.extend(["---", rec.body.strip()])
     return "\n".join(lines)
 
@@ -845,7 +874,10 @@ def recall_memory(
         recs.sort(key=lambda r: r.day or "", reverse=True)
         semantic = fts_only + recs
         if not bounds:
-            lines = [f"## Memory / recall  channel=entity_key  key={key}"]
+            lines = [
+                f"## Memory / recall  channel=entity_key  key={key}",
+                "Open a mem- id below for session_search session_id and around_message_id.",
+            ]
             for rec in semantic[:cap]:
                 lines.append(
                     f"- {rec.block_id}  {rec.day} {_week(rec)}  {rec.item_type}  {one_line(rec.body, 80)}"
@@ -860,7 +892,10 @@ def recall_memory(
                 continue
             semantic.append(rec)
         if not bounds:
-            lines = [f"## Memory / recall  channel=fts5  q={q}"]
+            lines = [
+                f"## Memory / recall  channel=fts5  q={q}",
+                "Open a mem- id below for session_search session_id and around_message_id.",
+            ]
             for row in fts:
                 rec = store.get(str(row["id"]))
                 if rec is not None and _is_rejected(rec):
@@ -2479,7 +2514,10 @@ RECALL_TRIGGER = (
     "detail, call recall_memory by topic, person, date or mem- ID. A name or date "
     "alone is a pointer, not evidence. Use expand_memory for missing related evidence. "
     "Use file search on memory files only if retrieval is insufficient or the original "
-    "source needs inspection. For exact past chat wording use session_search."
+    "source needs inspection. A one-line hit is not a miss: call recall_memory again "
+    "with that mem- id. The opened card prints session_search session_id and "
+    "around_message_id. For exact past chat wording call session_search with those "
+    "arguments instead of a fresh query."
 )
 
 _TIME_ARG_HINT = (
