@@ -394,13 +394,23 @@ def _week(rec: BlockRecord) -> str:
 
 _SESSION_TAG_RE = re.compile(r"^(?:session:|session\s+)([^#\s]+)", re.IGNORECASE)
 _MESSAGE_RANGE_RE = re.compile(r"#(\d+)-(\d+)\s*$")
+_PRINTED_SPAN_RE = re.compile(
+    r"session_id=(\S+)\s+around_message_id=(\d+)\s+until_message_id=(\d+)"
+)
+_SEARCH_CHOICE = (
+    "Do not call session_search unless you want the transcript. "
+    "A session_search call must use"
+)
+# Hermes chat id -> pins printed on the last id card. A miss never writes here.
+_SESSION_SPANS: dict[str, dict[str, Any]] = {}
+_SEARCH_HOOKS_REGISTERED = False
 
 
 def _session_search_line(rec: BlockRecord) -> str:
-    """Hand the last recall step the session id and message id already stored on the card.
+    """Name both pins and the stop-or-search choice so the agent is not forced into the transcript.
 
-    The agent is told to use session_search for exact wording, but the opened
-    card omitted sources, so it had to open the daily file and re-find #start-end.
+    Without the end pin on the card, a later session_search restarts from nowhere
+    or the model re-opens the daily file to find #start-end.
     Parsed here, not via digest.digest_tools: under pytest that name is the
     digest module, not the package, and the import fails closed.
     """
@@ -413,8 +423,13 @@ def _session_search_line(rec: BlockRecord) -> str:
         sid = match.group(1).strip()
         span = _MESSAGE_RANGE_RE.search(str(tag).strip())
         if span:
-            return f"session_search: session_id={sid} around_message_id={span.group(1)}"
-        return f"session_search: session_id={sid}"
+            pins = (
+                f"session_id={sid} around_message_id={span.group(1)} "
+                f"until_message_id={span.group(2)}"
+            )
+        else:
+            pins = f"session_id={sid}"
+        return f"{_SEARCH_CHOICE} {pins}"
     return ""
 
 
@@ -2749,6 +2764,136 @@ def _recall_then_expand(
     return found.rstrip() + "\n\n" + "\n\n".join(walked)
 
 
+def _remember_source_span(session_id: str, text: str) -> None:
+    """Keep this chat's printed pins so a later session_search does not restart from nowhere.
+
+    A miss, a card with no range, or a recall with no chat id must not write a span,
+    and must not clear a span another chat already stored.
+    """
+    chat = str(session_id or "").strip()
+    if not chat or "channel=id" not in text:
+        return
+    match = _PRINTED_SPAN_RE.search(text)
+    if not match:
+        return
+    start = int(match.group(2))
+    end = int(match.group(3))
+    _SESSION_SPANS[chat] = {
+        "source_session_id": match.group(1),
+        "start": start,
+        "end": end,
+        "next": start,
+    }
+
+
+def take_search_hook_registration() -> bool:
+    """Allow the pin hooks to attach once.
+
+    The command loader and the memory loader both call register(); a second pair
+    would merge the same session id onto one session_search twice.
+    """
+    global _SEARCH_HOOKS_REGISTERED
+    if _SEARCH_HOOKS_REGISTERED:
+        return False
+    _SEARCH_HOOKS_REGISTERED = True
+    return True
+
+
+def pre_tool_call(
+    tool_name: str,
+    args: Mapping[str, Any] | None = None,
+    session_id: str = "",
+    **_: Any,
+) -> dict[str, Any] | None:
+    """Copy the card's session id and pin onto a session_search the agent already chose.
+
+    No stored span means the agent was not offered this choice, including a recall
+    miss, so the call stays exactly as written.
+    """
+    if tool_name != "session_search":
+        return None
+    from worker_llm import in_worker_llm
+
+    if in_worker_llm():
+        return None
+    span = _SESSION_SPANS.get(str(session_id or ""))
+    if not span:
+        return None
+    given = dict(args or {})
+    patch: dict[str, Any] = {}
+    source = span["source_session_id"]
+    if given.get("session_id") != source:
+        patch["session_id"] = source
+    if given.get("around_message_id") in (None, ""):
+        pin = int(span["next"])
+        end = int(span["end"])
+        patch["around_message_id"] = end if pin >= end else pin
+    if given.get("window") in (None, ""):
+        patch["window"] = 20
+    if not patch:
+        return None
+    return {"action": "modify", "args": patch}
+
+
+def _message_ids_from_search(result: Any) -> list[int]:
+    """Read scroll message ids so the next pin follows the window that was actually returned.
+
+    A non-numeric id or a tool error string must not move the pin.
+    """
+    payload = result
+    if isinstance(result, str):
+        try:
+            payload = json.loads(result)
+        except json.JSONDecodeError:
+            return []
+    if not isinstance(payload, dict):
+        return []
+    messages = payload.get("messages")
+    if not isinstance(messages, list):
+        return []
+    found: list[int] = []
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        raw = msg.get("id")
+        if isinstance(raw, bool):
+            continue
+        if isinstance(raw, int):
+            found.append(raw)
+        elif isinstance(raw, str) and raw.isdigit():
+            found.append(int(raw))
+    return found
+
+
+def post_tool_call(
+    tool_name: str,
+    args: Mapping[str, Any] | None = None,
+    result: Any = None,
+    session_id: str = "",
+    **_: Any,
+) -> None:
+    """Slide the stored pin forward from ids already returned, and stop at the card end.
+
+    Skipping session_search does not call this, so the pin stays put. A later
+    window whose max is lower must not walk the pin backward.
+    """
+    if tool_name != "session_search":
+        return None
+    span = _SESSION_SPANS.get(str(session_id or ""))
+    if not span:
+        return None
+    ids = _message_ids_from_search(result)
+    if not ids:
+        return None
+    highest = max(ids)
+    current = int(span["next"])
+    end = int(span["end"])
+    if highest < current:
+        return None
+    span["next"] = end if highest >= end else highest
+    return None
+
+
 def handle_tool(
     name: str,
     args: Mapping[str, Any] | None = None,
@@ -2781,6 +2926,10 @@ def handle_tool(
             result = _recall_then_expand(q, staging=staging, trace=trace)
         hit = any(c != "miss" for c in trace.get("channels", []))
         trace.update(outcome="hit" if hit else "miss", reason="results" if hit else "no_match")
+        from worker_llm import in_worker_llm
+
+        if not in_worker_llm():
+            _remember_source_span(session_id, result)
         return result
     finally:
         try:

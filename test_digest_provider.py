@@ -69,7 +69,10 @@ def _block(*, block_id: str, body: str) -> str:
 def test_init_py_registers_slash_without_hooks():
     text = (_HERE / "__init__.py").read_text(encoding="utf-8")
     assert "register_command" in text
-    assert "register_hook" not in text
+    assert 'ctx.register_hook("pre_tool_call", pre_tool_call)' in text
+    assert 'ctx.register_hook("post_tool_call", post_tool_call)' in text
+    assert text.count("ctx.register_hook(") == 2
+    assert 'if hasattr(ctx, "register_hook"):' in text
     assert "hasattr" in text
     assert "register_memory_provider" in text
 

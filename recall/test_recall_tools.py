@@ -116,10 +116,10 @@ def test_recall_typo_id_one_hex_off(staging):
 
 
 def test_id_channel_points_session_search_at_message_window(tmp_path):
-    """The opened card must carry session_id and the #start message id.
+    """The opened card must offer stopping, and name both ends of the source range.
 
-    Without that line the agent only has a prose hint to call session_search
-    and has to re-read the daily file to find the window.
+    Without the end pin the agent has to re-read the daily file, or treats
+    session_search as required even when the card is enough.
     """
     daily = tmp_path / "daily"
     daily.mkdir()
@@ -140,7 +140,152 @@ def test_id_channel_points_session_search_at_message_window(tmp_path):
     )
     text = recall_memory(mem_id, staging=tmp_path)
     assert "channel=id" in text
-    assert "session_search: session_id=20261128_085040_50405fc0 around_message_id=120635" in text
+    assert (
+        "Do not call session_search unless you want the transcript. "
+        "A session_search call must use "
+        "session_id=20261128_085040_50405fc0 around_message_id=120635 "
+        "until_message_id=120734"
+    ) in text
+
+
+def _write_span_card(tmp_path: Path) -> str:
+    """Daily card whose sources range is the handoff fixture.
+
+    The pin numbers are the ones the hook tests assert, so a formatter change
+    fails here instead of sliding a different window.
+    """
+    daily = tmp_path / "daily"
+    daily.mkdir(parents=True, exist_ok=True)
+    (tmp_path / "weekly").mkdir(exist_ok=True)
+    (tmp_path / "monthly").mkdir(exist_ok=True)
+    mem_id = "mem-2026-12-16-event-aaaaaaaaaaaa"
+    (daily / "2026-12-16.md").write_text(
+        "---\n"
+        f"id: {mem_id}\n"
+        "type: event\n"
+        "entity: Show\n"
+        "confidence: high\n"
+        "status: candidate\n"
+        "sources: [session 20261128_085040_50405fc0#120635-120734]\n"
+        "---\n"
+        "Beginning: asked; Course: drafted; Outcome: saved.\n",
+        encoding="utf-8",
+    )
+    return mem_id
+
+
+def test_handle_tool_remembers_source_span(tmp_path):
+    """An id open must store the printed pins without changing the card text.
+
+    A second chat, a recall with no chat id, and a miss must not gain a span.
+    """
+    from recall import tools as recall_tools
+
+    recall_tools._SESSION_SPANS.clear()
+    mem_id = _write_span_card(tmp_path)
+    text = handle_tool(
+        "recall_memory", {"query": mem_id}, session_id="chat-a", staging=tmp_path
+    )
+    assert text.splitlines()[0].startswith("## Memory / block  channel=id")
+    span = recall_tools._SESSION_SPANS["chat-a"]
+    assert span == {
+        "source_session_id": "20261128_085040_50405fc0",
+        "start": 120635,
+        "end": 120734,
+        "next": 120635,
+    }
+    assert "chat-b" not in recall_tools._SESSION_SPANS
+    recall_memory(mem_id, staging=tmp_path)
+    assert set(recall_tools._SESSION_SPANS) == {"chat-a"}
+    miss = handle_tool(
+        "recall_memory",
+        {"query": "mem-2026-12-16-event-bbbbbbbbbbbb"},
+        session_id="chat-miss",
+        staging=tmp_path,
+    )
+    assert "channel=miss" in miss
+    assert "chat-miss" not in recall_tools._SESSION_SPANS
+
+
+def test_pre_tool_call_copies_printed_ids(tmp_path):
+    """Choosing session_search uses the card's ids; a miss leaves the call alone.
+
+    The hook must not invoke session_search. It only rewrites args the agent
+    already chose to send.
+    """
+    from recall import tools as recall_tools
+    from worker_llm import worker_llm_scope
+
+    recall_tools._SESSION_SPANS.clear()
+    mem_id = _write_span_card(tmp_path)
+    handle_tool(
+        "recall_memory", {"query": mem_id}, session_id="chat-a", staging=tmp_path
+    )
+    for args in ({"query": "wording"}, {}, {"session_id": "some-other-session"}):
+        modified = recall_tools.pre_tool_call("session_search", args, "chat-a")
+        assert modified is not None
+        assert modified["action"] == "modify"
+        assert modified["args"]["session_id"] == "20261128_085040_50405fc0"
+        assert modified["args"]["around_message_id"] == 120635
+        assert modified["args"]["window"] == 20
+    kept = recall_tools.pre_tool_call(
+        "session_search", {"around_message_id": 120700}, "chat-a"
+    )
+    assert kept is not None
+    assert "around_message_id" not in kept["args"]
+    assert kept["args"]["session_id"] == "20261128_085040_50405fc0"
+    assert "chat-b" not in recall_tools._SESSION_SPANS
+    assert recall_tools.pre_tool_call("session_search", {"query": "wording"}, "chat-b") is None
+    miss = handle_tool(
+        "recall_memory",
+        {"query": "mem-2026-12-16-event-bbbbbbbbbbbb"},
+        session_id="chat-miss",
+        staging=tmp_path,
+    )
+    assert "channel=miss" in miss
+    assert recall_tools.pre_tool_call("session_search", {"query": "wording"}, "chat-miss") is None
+    with worker_llm_scope():
+        assert recall_tools.pre_tool_call("session_search", {"query": "wording"}, "chat-a") is None
+
+
+def test_post_tool_call_slides_until_end_pin(tmp_path):
+    """Repeated session_search results append ids and stop on the card's end pin.
+
+    A result whose max is lower must not walk the stored pin backward.
+    """
+    from recall import tools as recall_tools
+
+    recall_tools._SESSION_SPANS.clear()
+    mem_id = _write_span_card(tmp_path)
+    handle_tool(
+        "recall_memory", {"query": mem_id}, session_id="chat-a", staging=tmp_path
+    )
+    recall_tools.post_tool_call(
+        "session_search",
+        {"query": "wording"},
+        {"messages": [{"id": 120635}, {"id": 120640}, {"id": 120648}]},
+        "chat-a",
+    )
+    slid = recall_tools.pre_tool_call("session_search", {"query": "wording"}, "chat-a")
+    assert slid is not None
+    assert slid["args"]["around_message_id"] == 120648
+    assert slid["args"]["session_id"] == "20261128_085040_50405fc0"
+    recall_tools.post_tool_call(
+        "session_search",
+        {},
+        json.dumps({"messages": [{"id": 120740}]}),
+        "chat-a",
+    )
+    pinned = recall_tools.pre_tool_call("session_search", {"query": "wording"}, "chat-a")
+    assert pinned is not None
+    assert pinned["args"]["around_message_id"] == 120734
+    recall_tools.post_tool_call(
+        "session_search",
+        {},
+        {"messages": [{"id": 120600}]},
+        "chat-a",
+    )
+    assert recall_tools._SESSION_SPANS["chat-a"]["next"] == 120734
 
 
 def test_recall_channels(staging):
