@@ -109,8 +109,9 @@ Rules for the array:
   without broadening applicability or applying one aspect's guidance to another
   audience or situation. For each field, keep specific source scope; if none is
   specific, use null if any source used null, and `any` only if all used `any`.
-  For `constraints` and `exclusions`, keep the deduplicated union verbatim (at most
-  six entries per list). If the scopes conflict, a source scope is missing, or no
+  For `constraints` and `exclusions`, rewrite the source lists into at most six
+  entries per list that still cover every source restriction. If they cannot be
+  combined faithfully, the scopes conflict, a source scope is missing, or no
   single scope faithfully represents both cards, keep them separate. Do not use
   update or drop as a workaround. A patch replacing a nest must send the full nest
   including all six compatibility fields.

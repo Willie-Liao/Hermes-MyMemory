@@ -1147,7 +1147,11 @@ def _merge_op(nest_keywords: list[dict]) -> dict:
 
 
 def test_merge_preserves_scope_and_rejects_conflicting_scopes():
-    """Keep submitted and patched scope intact through apply and daily YAML reload."""
+    """Keep submitted and patched scope intact through apply and daily YAML reload.
+
+    Constraint and exclusion lists may be rewritten on merge; validation only
+    checks format and the six-item cap so a 4+4 source union can still combine.
+    """
     import yaml
     from digest_tools import merge_operations_patch
 
@@ -1177,6 +1181,16 @@ def test_merge_preserves_scope_and_rejects_conflicting_scopes():
         assert not operations.validate_operation(op, blocks, blocks_by_id=blocks)
         merged = operations.apply_operation(op, [survivor, absorbed])
         assert len(merged) == 1 and merged[0]["compatibility"] == combined
+        rewritten = dict(
+            combined,
+            constraints=["Venue booking requires the deposit waiver"],
+            exclusions=["Public events are out of scope"],
+        )
+        op[kind]["compatibility"] = rewritten
+        assert not operations.validate_operation(op, blocks, blocks_by_id=blocks)
+        rewritten_merged = operations.apply_operation(op, [survivor, absorbed])
+        assert len(rewritten_merged) == 1 and rewritten_merged[0]["compatibility"] == rewritten
+        op[kind]["compatibility"] = combined
         assert not any(item.operation == "merge" for item in operations.build_update_operations(
             [survivor, absorbed], [dict(absorbed, merge_into=survivor["id"])],
         ))
@@ -1187,9 +1201,9 @@ def test_merge_preserves_scope_and_rejects_conflicting_scopes():
         rendered = digest._render_digest_block(saved, saved["body"])
         assert yaml.safe_load(rendered.split("---", 2)[1])["compatibility"] == combined
         for wrong in (dict(combined, audience=None), dict(combined, situation=" ANY "),
-                      dict(combined, constraints=[]), dict(combined, exclusions=[]),
-                      dict(combined, constraints=["Deposit waived", "Deposit waived"]),
-                      dict(combined, constraints=["Invented prerequisite"]),
+                      dict(combined, constraints=["a", "b", "c", "d", "e", "f", "g"]),
+                      dict(combined, exclusions=["a", "b", "c", "d", "e", "f", "g"]),
+                      dict(combined, constraints=[""]),
                       {"task": "Reserve a venue"}, None):
             op[kind]["compatibility"] = wrong
             assert any("compatibility" in e for e in operations.validate_operation(op, blocks, blocks_by_id=blocks))
@@ -1197,8 +1211,6 @@ def test_merge_preserves_scope_and_rejects_conflicting_scopes():
         op[kind].pop("compatibility")
         assert any("compatibility" in e for e in operations.validate_operation(op, blocks, blocks_by_id=blocks))
         op[kind]["compatibility"] = combined
-        survivor["compatibility"] = dict(scope, constraints=["Deposit required"])
-        assert any("compatibility" in e for e in operations.validate_operation(op, blocks, blocks_by_id=blocks))
         survivor["compatibility"] = dict(scope, audience="Parents")
         assert any("compatibility" in e for e in operations.validate_operation(op, blocks, blocks_by_id=blocks))
         survivor["compatibility"] = dict(scope, task=None, situation=None)

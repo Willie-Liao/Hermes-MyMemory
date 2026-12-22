@@ -416,7 +416,8 @@ def _merge_nest_object_schema(worker_type: str) -> dict[str, Any]:
             "additionalProperties": False,
             "description": (
                 "Use only for a procedure survivor. Write one faithful six-field compatibility "
-                "object from all source scopes. Keep every source constraint and exclusion verbatim; "
+                "object from all source scopes. Rewrite constraints and exclusions into at most "
+                "six items that still cover every source restriction; "
                 "do not merge if scope is missing or cannot be combined without changing applicability."
             ),
             "required": ["obstacle", "solution", "procedure_keywords", "compatibility"],
@@ -441,7 +442,8 @@ def _merge_nest_object_schema(worker_type: str) -> dict[str, Any]:
             "additionalProperties": False,
             "description": (
                 "Use only for a decision survivor. Write one faithful six-field compatibility "
-                "object from all source scopes. Keep every source constraint and exclusion verbatim; "
+                "object from all source scopes. Rewrite constraints and exclusions into at most "
+                "six items that still cover every source restriction; "
                 "do not merge if scope is missing or cannot be combined without changing applicability."
             ),
             "required": ["kind", "subject", "ruling", "compatibility"],

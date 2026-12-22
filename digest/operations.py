@@ -391,11 +391,11 @@ def _validate_merge_nests(
     scope_only: bool = False,
     require_exact_scope: bool = False,
 ) -> list[str]:
-    """Let the proposer reconcile scope without dropping explicit restrictions.
+    """Let the proposer rewrite constraints and exclusions so a merge can stay within the six-item cap.
 
-    The proposer judges semantic compatibility; this guard checks the shape,
-    unknown/unrestricted markers and literal prerequisites and exceptions.
-    Code-owned merges have no semantic judgment and require exact scope.
+    The proposer judges semantic coverage of source restrictions; this guard
+    checks shape, the cap, unknown/unrestricted markers, and the four rephrase
+    fields. Code-owned merges have no semantic judgment and require exact scope.
 
     Apply checks scope again against the live board because legacy callers and
     exhausted retries can reach writeback without passing proposal validation.
@@ -458,10 +458,6 @@ def _validate_merge_nests(
                             expected = None if None in values else "any"
                             if merged_value != expected:
                                 errors.append(f"{prefix}.{field} must stay {expected!r} when no source is specific")
-                    for field in ("constraints", "exclusions"):
-                        expected_items = {item for source in source_scopes for item in source[field]}
-                        if set(scope[field]) != expected_items or len(scope[field]) != len(expected_items):
-                            errors.append(f"{prefix}.{field} must preserve the union of source entries verbatim")
     elif any("compatibility" in (getattr(op, key) or {}) for key in present):
         errors.append("merge compatibility is only allowed on decisions and procedures")
     if scope_only:
