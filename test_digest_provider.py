@@ -75,6 +75,7 @@ def test_init_py_registers_slash_without_hooks():
     assert 'if hasattr(ctx, "register_hook"):' in text
     assert "hasattr" in text
     assert "register_memory_provider" in text
+    assert "from recall.tools import post_tool_call, pre_tool_call, take_search_hook_registration" in text
 
 
 @pytest.mark.skipif(

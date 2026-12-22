@@ -281,7 +281,9 @@ def register(ctx) -> None:
     The pre-restart WeChat line can miss the adapter, so an unsent runtime-deps
     notice is delivered only once this load actually registers the provider.
     The session_search pin hooks attach once: a second loader would copy the
-    same session id onto one call twice.
+    same session id onto one call twice. Those hooks come from the same
+    recall.tools module provider.py already uses, because Hermes loads this
+    plugin under two package names.
     PluginContext has no register_memory_provider (mempalace crash). The
     memory loader's collector has no register_command. hasattr so one
     register() serves both loaders without dual recall hooks.
@@ -326,7 +328,7 @@ def register(ctx) -> None:
             args_hint="[update [YYYY-MM]|show [YYYY-MM]|help]",
         )
     if hasattr(ctx, "register_hook"):
-        from .recall.tools import post_tool_call, pre_tool_call, take_search_hook_registration
+        from recall.tools import post_tool_call, pre_tool_call, take_search_hook_registration
 
         if take_search_hook_registration():
             ctx.register_hook("pre_tool_call", pre_tool_call)
