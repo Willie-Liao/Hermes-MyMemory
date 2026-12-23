@@ -389,15 +389,12 @@ def test_handle_tool_recall_then_expand(staging):
     assert "depth=2" not in ladder_only
 
 
-def test_handle_tool_expand_rewrites_to_recall_first(staging):
-    text = handle_tool(
-        "expand_memory",
-        {"id_or_key": SEED, "depth": 0},
-        staging=staging,
-    )
-    assert SEED in text
-    assert HOP1 in text and HOP2 in text
-    assert "depth=2" in text
+def test_handle_tool_expand_memory_is_retired(staging):
+    """A leftover chat call must fail instead of silently walking the graph."""
+    import pytest
+
+    with pytest.raises(NotImplementedError, match="expand_memory"):
+        handle_tool("expand_memory", {"id_or_key": SEED}, staging=staging)
 
 
 def test_handle_tool_ghost_skips_expand(staging):
@@ -695,6 +692,9 @@ def test_recall_tool_description_says_when_and_matches_headers():
     assert "mem-" in RECALL_TRIGGER
     assert "Band " not in desc and "file search" in desc
     assert "Channel 4" not in desc
+    assert "expand_memory" not in {row["name"] for row in TOOL_SCHEMAS}
+    assert "expand_memory" not in RECALL_TRIGGER
+    assert "expand_memory" not in desc
     for field in ("time_from", "time_to"):
         assert not re.search(
             r"(?<!\()Band [A-D]\b", schema["parameters"]["properties"][field]["description"]

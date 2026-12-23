@@ -1,7 +1,7 @@
-"""recall_memory (channel ladder) and expand_memory (depth≤2 PPR).
+"""recall_memory (channel ladder) with an internal depth≤2 PPR walk.
 
-Two tools, not three: a mode=auto finder that also expands made search_memory a
-duplicate and was rewound. Fail-open to date sort when the subgraph is a clique.
+The chat surface is one tool: related cards expand inside recall so the model
+cannot skip the find. Fail-open to date sort when the subgraph is a clique.
 """
 
 from __future__ import annotations
@@ -2527,7 +2527,7 @@ RECALL_TRIGGER = (
     "Use facts already established in the conversation or supplied memory without "
     "fetching them again. If that context does not already state a needed historical "
     "detail, call recall_memory by topic, person, date or mem- ID. A name or date "
-    "alone is a pointer, not evidence. Use expand_memory for missing related evidence. "
+    "alone is a pointer, not evidence. "
     "Use file search on memory files only if retrieval is insufficient or the original "
     "source needs inspection. A one-line hit is not a miss: call recall_memory again "
     "with that mem- id. The opened card prints session_search session_id and "
@@ -2578,22 +2578,6 @@ TOOL_SCHEMAS = [
                 },
             },
             "required": ["query"],
-        },
-    },
-    {
-        "name": "expand_memory",
-        "description": (
-            "Neighborhood walk. Chat/eval must not use this as the first step: "
-            "the host rewrites a lone call into recall_memory then expand."
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "id_or_key": {"type": "string"},
-                "depth": {"type": "integer", "default": 2},
-                "min_weight": {"type": "number", "default": 0.5},
-            },
-            "required": ["id_or_key"],
         },
     },
 ]
@@ -2904,26 +2888,22 @@ def handle_tool(
 ) -> str:
     """Count each user-facing lookup once even when it triggers multiple internal searches.
 
-    A lone expand_memory call is rewritten to recall(id_or_key) then expand so
-    the model cannot PPR-walk before a find.
+    A leftover expand_memory chat call must fail so the model cannot skip recall
+    and PPR-walk from an id alone.
     """
     args = args or {}
-    if name not in {"recall_memory", "expand_memory"}:
+    if name != "recall_memory":
         raise NotImplementedError(name)
     started = time.perf_counter()
     trace = {"trace_id": uuid.uuid4().hex, "session_id": session_id, "turn_id": turn_id,
              "mode": name, "outcome": "error", "reason": "lookup_failed",
              "selected": [], "expanded_ids": [], "stages_ms": {}}
     try:
-        if name == "recall_memory":
-            result = _recall_then_expand(
-                str(args.get("query") or ""), k=int(args.get("k") or 8), staging=staging,
-                time_from=str(args["time_from"]) if args.get("time_from") else None,
-                time_to=str(args["time_to"]) if args.get("time_to") else None, trace=trace,
-            )
-        else:
-            q = str(args.get("id_or_key") or args.get("id") or args.get("query") or "")
-            result = _recall_then_expand(q, staging=staging, trace=trace)
+        result = _recall_then_expand(
+            str(args.get("query") or ""), k=int(args.get("k") or 8), staging=staging,
+            time_from=str(args["time_from"]) if args.get("time_from") else None,
+            time_to=str(args["time_to"]) if args.get("time_to") else None, trace=trace,
+        )
         hit = any(c != "miss" for c in trace.get("channels", []))
         trace.update(outcome="hit" if hit else "miss", reason="results" if hit else "no_match")
         from worker_llm import in_worker_llm

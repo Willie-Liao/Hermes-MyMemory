@@ -1161,7 +1161,7 @@ def handle_monthly(raw_args: str) -> str:
 
 
 def lookup_by_id(mem_id: str) -> dict[str, Any] | None:
-    """Find a stored decision, procedure, or progress item by id for expand_memory."""
+    """Find a stored decision, procedure, or progress item by id for the internal expand walk."""
     folder = month_file_path("x").parent
     if not folder.is_dir():
         return None

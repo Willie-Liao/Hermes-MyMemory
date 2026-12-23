@@ -185,7 +185,7 @@ def test_system_prompt_band_c_weekday_ladder_not_whole_week():
     text = MyMemoryProvider().system_prompt_block()
     assert "Band " not in text and "daily YAML" not in text
     assert text.index("recall_memory") < text.index("file search")
-    assert "expand_memory" in text and "live roster" in text
+    assert "expand_memory" not in text and "live roster" in text
 
 
 def test_system_prompt_names_bands_by_visible_header():
@@ -708,6 +708,8 @@ def test_provider_tool_schemas_include_monthly():
     assert "mymemory_digest" in names
     assert "mymemory_weekly" in names
     assert "mymemory_monthly" in names
+    assert "recall_memory" in names
+    assert "expand_memory" not in names
     monthly = next(row for row in MyMemoryProvider().get_tool_schemas() if row["name"] == "mymemory_monthly")
     assert "suggest" in monthly["description"]
     assert "apply" not in monthly["description"]

@@ -228,7 +228,7 @@ def adjacency(
     *,
     min_weight: float = 0.0,
 ) -> dict[str, dict[str, tuple[float, str, str]]]:
-    """node → neighbor → (weight, type, src) for expand_memory / PPR."""
+    """node → neighbor → (weight, type, src) for the internal PPR walk."""
     adj: dict[str, dict[str, tuple[float, str, str]]] = {}
     for edge in edges:
         w = float(edge.get("weight") or 0)

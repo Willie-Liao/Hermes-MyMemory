@@ -485,7 +485,7 @@ class MyMemoryProvider(MemoryProvider):
         later user correction can bind to the co-retrieved set without mutating
         card bodies in the recall path.
         """
-        if tool_name in {"recall_memory", "expand_memory"}:
+        if tool_name == "recall_memory":
             from recall.tools import handle_tool, _MEM_ID_RE
 
             sid = str(kwargs.get("session_id") or self._session_id or "")

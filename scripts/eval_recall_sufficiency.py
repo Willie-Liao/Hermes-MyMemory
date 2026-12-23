@@ -327,8 +327,7 @@ def tool_menus(recall_schema: dict[str, Any]) -> dict[str, list[dict[str, Any]]]
         "recall_memory\n"
         "session_search\n"
         "search_files\n"
-        "web_search\n"
-        "expand_memory"
+        "web_search"
     )
     search_desc = (
         "Search 35 additional tools that are loaded on demand. "

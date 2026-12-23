@@ -142,7 +142,7 @@ Estimate-only forms never write staging or start workers. Confirmed runs skip me
 
 **Current (unchanged) same-day supersede.** On today's daily file, Phase-1 persist then `supersede` overwrites the target body, stamps `superseded_at`, and purges the helper. Clock/UI leftover Phase-2 still applies same-file supersedes the same way. Do not use this path to rewrite history.
 
-**After this change: retrieval-grounded past-day update.** When `recall_memory` / `expand_memory` returns cards, MyMemory stores at most **8 ordered mem-ids** on that session's `.digest-state.json` entry for **30 minutes**. After the chat turn, a background Phase-2 check (non-blocking) may patch an **older past-day** card without changing its body or id:
+**After this change: retrieval-grounded past-day update.** When `recall_memory` returns cards, MyMemory stores at most **8 ordered mem-ids** on that session's `.digest-state.json` entry for **30 minutes**. After the chat turn, a background Phase-2 check (non-blocking) may patch an **older past-day** card without changing its body or id:
 
 ```yaml
 valid_to: YYYY-MM-DD
