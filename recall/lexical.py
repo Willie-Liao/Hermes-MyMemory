@@ -1,72 +1,16 @@
-"""FTS5 BM25 over (entity, body) so identifier queries hit without a Python ranker.
+"""Card substring scan so alias fragments hit without a SQLite FTS table.
 
-Default unicode61 misses 'semicolon' against 'semicolons'; porter unicode61 is
-the measured difference between zero hits and the 08-12 seed.
+FTS5 porter unicode61 stored 还餐具提醒 as one token and never indexed aliases,
+so 还餐具 missed the cutlery card. Scanning entity, aliases, and body keeps
+Channel 3 inside recall_memory instead of an agent grep script.
 """
 
 from __future__ import annotations
 
 import re
-import sqlite3
-import time
 from pathlib import Path
 
 from .ids import BlockIndex, BlockRecord, staging_root
-
-TOKENIZER = "porter unicode61"
-TOKENIZER_PLAIN = "unicode61"
-
-
-def lexical_db_path(staging: Path | None = None) -> Path:
-    return staging_root(staging) / ".lexical.db"
-
-
-def _create_table(con: sqlite3.Connection, tokenizer: str) -> None:
-    con.execute("DROP TABLE IF EXISTS blocks")
-    con.execute(
-        f"CREATE VIRTUAL TABLE blocks USING fts5("
-        f"entity, body, id UNINDEXED, day UNINDEXED, tokenize='{tokenizer}')"
-    )
-
-
-def rebuild_lexical(
-    staging: Path | None = None,
-    *,
-    tokenizer: str = TOKENIZER,
-    records: list[BlockRecord] | None = None,
-    db_path: Path | None = None,
-) -> float:
-    """Rebuild the FTS5 table; returns wall-ms so the <100ms bound stays testable.
-
-    Skip ``status: rejected`` cards unless the caller passed an explicit record
-    list, so a closed contradiction cannot win BM25 after a daily-file patch.
-    """
-    root = staging_root(staging)
-    path = db_path or lexical_db_path(root)
-    if records is None:
-        rows = [
-            rec
-            for rec in BlockIndex(root).records
-            if str(rec.parsed.get("status") or "").strip() != "rejected"
-        ]
-    else:
-        rows = records
-    t0 = time.perf_counter()
-    con = sqlite3.connect(str(path))
-    try:
-        _create_table(con, tokenizer)
-        con.executemany(
-            "INSERT INTO blocks(entity, body, id, day) VALUES (?, ?, ?, ?)",
-            [
-                (rec.entity, rec.body, rec.block_id, rec.day)
-                for rec in rows
-            ],
-        )
-        con.commit()
-    finally:
-        con.close()
-    return (time.perf_counter() - t0) * 1000.0
-
 
 _STOP = {
     "the", "and", "what", "else", "did", "we", "already", "about", "how",
@@ -75,10 +19,9 @@ _STOP = {
 
 
 def _match_variants(query: str) -> list[str]:
-    """Prefer exact MATCH, then token OR — sentence AND is why P3 returned miss.
+    """Keep content tokens so a sentence query can still hit after whole-query miss.
 
-    FTS5 AND on 'Did we already fix the semicolon digest bug' needs every
-    stopword in one card; OR of content tokens still ranks the 08-12 seed.
+    Stopwords and tokens of length <= 2 would otherwise flood the any-token stage.
     """
     q = str(query or "").strip()
     if not q:
@@ -100,44 +43,55 @@ def search_lexical(
     staging: Path | None = None,
     tokenizer: str | None = None,
     db_path: Path | None = None,
+    records: list[BlockRecord] | None = None,
 ) -> list[dict[str, object]]:
-    """Rank by FTS5 bm25() (lower is better); recency breaks ties."""
+    """Scan live cards so an alias fragment can hit without rebuilding .lexical.db.
+
+    Rank by kept-token hits, then newer day. bm25 stays lower-is-better for
+    guidance scoring that still divides by min(bm25). Callers that already hold
+    a BlockIndex pass records so handle_tool does not parse every daily twice.
+    """
+    del tokenizer, db_path
     q = str(query or "").strip()
     if not q:
         return []
     root = staging_root(staging)
-    path = db_path or lexical_db_path(root)
-    if tokenizer and tokenizer != TOKENIZER:
-        tmp = path.with_name(path.name + f".{tokenizer}")
-        rebuild_lexical(root, tokenizer=tokenizer, db_path=tmp)
-        path = tmp
-    elif not path.is_file():
-        rebuild_lexical(root, db_path=path)
-    con = sqlite3.connect(str(path))
-    rows: list = []
-    try:
-        sql = (
-            "SELECT id, day, entity, bm25(blocks) AS rank "
-            "FROM blocks WHERE blocks MATCH ? "
-            "ORDER BY rank ASC, day DESC LIMIT ?"
-        )
-        for variant in _match_variants(q):
-            try:
-                rows = con.execute(sql, (variant, int(k))).fetchall()
-            except sqlite3.OperationalError:
-                rows = []
-            if rows:
-                break
-    finally:
-        con.close()
+    rows = records if records is not None else BlockIndex(root).records
+    tokens = re.findall(r"[A-Za-z0-9\u4e00-\u9fff]+", q)
+    kept = [t for t in tokens if t.casefold() not in _STOP and len(t) > 2]
+    q_fold = q.casefold()
+    kept_fold = [t.casefold() for t in kept]
+    scored: list[tuple[int, str, BlockRecord, str]] = []
+    for rec in rows:
+        if str(rec.parsed.get("status") or "").strip() == "rejected":
+            continue
+        parts = [rec.entity or "", rec.body or ""]
+        raw_aliases = rec.parsed.get("entity_aliases")
+        if isinstance(raw_aliases, list):
+            parts.extend(str(alias or "") for alias in raw_aliases)
+        haystack = "\n".join(parts).casefold()
+        hit_count = sum(1 for token in kept_fold if token in haystack)
+        scored.append((hit_count, rec.day or "", rec, haystack))
+    id_query = q.casefold().startswith("mem-")
+    stages = [
+        [row for row in scored if q_fold in row[3]],
+        [] if id_query else [row for row in scored if kept_fold and all(token in row[3] for token in kept_fold)],
+        [] if id_query else [row for row in scored if kept_fold and row[0] > 0],
+    ]
+    chosen: list[tuple[int, str, BlockRecord, str]] = []
+    for stage in stages:
+        if stage:
+            chosen = stage
+            break
+    chosen.sort(key=lambda row: (row[0], row[1]), reverse=True)
     out: list[dict[str, object]] = []
-    for i, (block_id, day, entity, rank) in enumerate(rows, start=1):
+    for i, (hit_count, day, rec, _haystack) in enumerate(chosen[: int(k)], start=1):
         out.append(
             {
-                "id": block_id,
+                "id": rec.block_id,
                 "day": day,
-                "entity": entity,
-                "bm25": float(rank) if rank is not None else 0.0,
+                "entity": rec.entity,
+                "bm25": float(-hit_count),
                 "rank": i,
                 "channel": "fts5",
             }

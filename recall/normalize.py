@@ -144,7 +144,9 @@ def load_entity_index(staging: Path | None = None) -> dict[str, dict[str, Any]]:
 def lookup_key(query: str, index: dict[str, dict[str, Any]] | None = None) -> str | None:
     """Resolve English and original-language queries onto one English key when the match is unique.
 
-    Ambiguous alias hits return None so Channel 2 cannot fuse two entities; the ladder falls through.
+    A distinctive fragment such as 还餐具 must hit 还餐具提醒; without reverse matching Channel 2
+    falls through and the cutlery card never opens. Ambiguous alias hits return None so Channel 2
+    cannot fuse two entities; the ladder falls through.
     """
     q = entity_key(query)
     if not q:
@@ -153,28 +155,38 @@ def lookup_key(query: str, index: dict[str, dict[str, Any]] | None = None) -> st
     if q in idx:
         return q
     hits: dict[str, int] = {}
+    reverse_hits: set[str] = set()
+    q_ascii = all(ord(ch) < 128 for ch in q)
+    q_too_short_for_reverse = (q_ascii and len(q) < 4) or ((not q_ascii) and len(q) < 2)
     for k, node in idx.items():
         surfaces = [k, entity_key(str(node.get("canonical") or ""))]
         for alias in node.get("aliases") or []:
             surfaces.append(entity_key(str(alias)))
         for surface in dict.fromkeys(s for s in surfaces if s):
-            if surface != q and surface not in q:
+            forward = surface == q or surface in q
+            reverse = (not forward) and (q in surface) and (not q_too_short_for_reverse)
+            if not forward and not reverse:
                 continue
-            if surface != q:
+            if surface != q and forward:
                 ascii_only = all(ord(ch) < 128 for ch in surface)
                 if ascii_only and len(surface) < 4:
                     continue
                 if not ascii_only and len(surface) < 2:
                     continue
+            if reverse:
+                reverse_hits.add(k)
+                continue
             if len(surface) > hits.get(k, 0):
                 hits[k] = len(surface)
-    if not hits:
+    if hits:
+        best = max(hits.values())
+        winners = [k for k, length in hits.items() if length == best]
+        if len(winners) != 1:
+            return None
+        return winners[0]
+    if len(reverse_hits) != 1:
         return None
-    best = max(hits.values())
-    winners = [k for k, length in hits.items() if length == best]
-    if len(winners) != 1:
-        return None
-    return winners[0]
+    return next(iter(reverse_hits))
 
 
 def multi_day_keys(index: dict[str, dict[str, Any]]) -> list[str]:

@@ -8,7 +8,6 @@ from zoneinfo import ZoneInfo
 from recall.conftest import HOP1, HOP2, OVERLAP, SEED, _block, write_fake_staging
 from recall.embed import DEFAULT_MODEL, rerank_embed
 from recall.ids import BlockIndex
-from recall.lexical import rebuild_lexical
 from recall.tools import TOOL_SCHEMAS, expand_memory, handle_tool, recall_memory
 
 DIGEST_LEGACY = "mem-2026-06-01-fact-aaaaaaaaaaaa"
@@ -93,7 +92,6 @@ def _clocked_time_staging(root: Path) -> Path:
         ),
         encoding="utf-8",
     )
-    rebuild_lexical(root)
     return root
 
 
@@ -328,7 +326,6 @@ def test_recall_bilingual_entity_queries(tmp_path):
         ),
         encoding="utf-8",
     )
-    rebuild_lexical(tmp_path)
     write_entity_index(tmp_path)
     english = recall_memory("what did we do about memory digest?", staging=tmp_path)
     chinese = recall_memory("记忆摘要相关的记忆有哪些？", staging=tmp_path)
@@ -338,6 +335,57 @@ def test_recall_bilingual_entity_queries(tmp_path):
     assert "key=memorydigest" in chinese
     assert old_id in english and new_id in english
     assert old_id in chinese and new_id in chinese
+
+
+def test_recall_unique_alias_fragment_hits_entity_key(tmp_path):
+    """还餐具 must open the cutlery card through Channel 2, not fall through to L1 chat."""
+    from recall.normalize import write_entity_index
+
+    daily = tmp_path / "daily"
+    daily.mkdir(parents=True)
+    (tmp_path / "weekly").mkdir()
+    (tmp_path / "monthly").mkdir()
+    cutlery_id = "mem-2026-12-11-event-339e13ba5db0"
+    (daily / "2026-12-11.md").write_text(
+        _block(
+            mem_id=cutlery_id,
+            type_="event",
+            entity="cutlery return reminder",
+            body="Beginning: asked to return cutlery; Course: logged; Outcome: noted.",
+            extra="entity_aliases: [还餐具提醒]\npredicate: cutlery_return\n",
+        ),
+        encoding="utf-8",
+    )
+    write_entity_index(tmp_path)
+    text = recall_memory("还餐具", staging=tmp_path)
+    assert "channel=entity_key" in text
+    assert cutlery_id in text
+
+
+def test_recall_alias_fragment_scan_when_lookup_misses(tmp_path, monkeypatch):
+    """If Channel 2 misses, the card scan must still find 还餐具 on alias 还餐具提醒."""
+    from recall.normalize import write_entity_index
+
+    daily = tmp_path / "daily"
+    daily.mkdir(parents=True)
+    (tmp_path / "weekly").mkdir()
+    (tmp_path / "monthly").mkdir()
+    cutlery_id = "mem-2026-12-11-event-339e13ba5db0"
+    (daily / "2026-12-11.md").write_text(
+        _block(
+            mem_id=cutlery_id,
+            type_="event",
+            entity="cutlery return reminder",
+            body="Beginning: asked to return the dishes; Course: logged; Outcome: noted.",
+            extra="entity_aliases: [还餐具提醒]\npredicate: cutlery_return\n",
+        ),
+        encoding="utf-8",
+    )
+    write_entity_index(tmp_path)
+    monkeypatch.setattr("recall.tools.lookup_key", lambda *_a, **_k: None)
+    text = recall_memory("还餐具", staging=tmp_path)
+    assert "channel=fts5" in text
+    assert cutlery_id in text
 
 
 def test_expand_ppr_order_and_depth_clamp(staging):
@@ -373,6 +421,13 @@ def test_handle_tool_id_expands_opened_card_once(staging, tmp_path, monkeypatch)
     assert "Obstacle: merge slots drifted" in text
     assert "Obstacle: extra commas in digest output" in text
     assert "Beginning: semicolon digest bug returned" in text
+    topic = handle_tool("recall_memory", {"query": "semicolon"}, staging=staging)
+    topic_rows = (tmp_path / "metrics" / "llm-usage.jsonl").read_text().splitlines()
+    topic_trace = json.loads(topic_rows[-1])["retrieval"]
+    assert topic_trace["stages_ms"]["lookup"] >= 0
+    assert topic_trace["stages_ms"]["lexical"] >= 0
+    assert "duration_ms" not in topic
+    assert "stages_ms" not in topic
 
 
 def test_handle_tool_recall_then_expand(staging):
@@ -444,11 +499,9 @@ _MIXED_QUERY = "记忆摘要相关的记忆有哪些？ also memory digest"
 def test_handle_tool_parses_daily_cards_once(tmp_path, monkeypatch):
     """Every query piece, expand, stamp, and edge rewrite must share one BlockIndex."""
     from recall import ids
-    from recall.lexical import rebuild_lexical
 
     monkeypatch.setenv("RECALL_PERSIST_IN_TEST", "1")
     write_fake_staging(tmp_path)
-    rebuild_lexical(tmp_path)
     real = ids.load_blocks
     calls = {"n": 0}
 
@@ -519,7 +572,6 @@ def test_recall_omits_rejected_except_exact_id(tmp_path, monkeypatch):
         "Canteen zxqvrejectedcanteen is open.\n",
         encoding="utf-8",
     )
-    rebuild_lexical(tmp_path)
     fts = recall_memory("zxqvrejectedcanteen", staging=tmp_path)
     assert _REJECTED_ID not in fts
     ident = recall_memory(_REJECTED_ID, staging=tmp_path)
@@ -690,6 +742,12 @@ def test_recall_tool_description_says_when_and_matches_headers():
     assert "session_search" in desc
     assert "pointer" in RECALL_TRIGGER
     assert "mem-" in RECALL_TRIGGER
+    assert "distinctive" in RECALL_TRIGGER
+    assert "confirm" in RECALL_TRIGGER
+    assert "summarise" in RECALL_TRIGGER or "summarize" in RECALL_TRIGGER
+    query_desc = schema["parameters"]["properties"]["query"]["description"]
+    assert "distinctive" in query_desc
+    assert "confirm" in query_desc
     assert "Band " not in desc and "file search" in desc
     assert "Channel 4" not in desc
     assert "expand_memory" not in {row["name"] for row in TOOL_SCHEMAS}

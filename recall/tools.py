@@ -859,14 +859,26 @@ def recall_memory(
             store, bounds[0], bounds[1]
         )
 
+    if _trace is not None:
+        stages = _trace.setdefault("stages_ms", {})
+        stages.setdefault("lookup", 0.0)
+        stages.setdefault("lexical", 0.0)
+        stages.setdefault("embedding", 0.0)
+        stages.setdefault("l1", 0.0)
+    lookup_started = time.perf_counter()
     idx = load_entity_index(root)
     key = lookup_key(q, idx) or entity_key(q)
     node = idx.get(key) if key else None
-    fts = search_lexical(q, k=cap, staging=root)
+    if _trace is not None:
+        _trace["stages_ms"]["lookup"] = round((time.perf_counter() - lookup_started) * 1000, 3)
+    lexical_started = time.perf_counter()
+    fts = search_lexical(q, k=cap, staging=root, records=store.records)
     if not fts and node:
         surface = str(node.get("canonical") or key or "")
         if surface and surface != q:
-            fts = search_lexical(surface, k=cap, staging=root)
+            fts = search_lexical(surface, k=cap, staging=root, records=store.records)
+    if _trace is not None:
+        _trace["stages_ms"]["lexical"] = round((time.perf_counter() - lexical_started) * 1000, 3)
     log_fts_miss(q, bool(fts), staging=root)
 
     member_ids = set(str(x) for x in (node.get("mem_ids") or []) if x) if node else set()
@@ -997,6 +1009,7 @@ def recall_memory(
             )
 
     if budget.get("L1"):
+        l1_started = time.perf_counter()
         l1 = search_l1(
             q,
             valid_from=valid_from,
@@ -1004,6 +1017,8 @@ def recall_memory(
             time_from=applied_lo.isoformat() if applied_lo is not None else None,
             time_to=applied_hi.isoformat() if applied_hi is not None else None,
         )
+        if _trace is not None:
+            _trace["stages_ms"]["l1"] = round((time.perf_counter() - l1_started) * 1000, 3)
         if l1:
             lines = [f"## Memory / recall  channel=l1  q={q}"]
             for hit in l1:
@@ -1805,7 +1820,7 @@ def _guidance_recall(
         trace["reason"] = "monthly_compatibility_rejected"
         return f"## Memory / recall  channel=miss  q={query}\n"
     allowed = {"decision", "procedure"}
-    fts = search_lexical(query, k=k, staging=staging)
+    fts = search_lexical(query, k=k, staging=staging, records=store.records)
     scored: list[tuple[BlockRecord, float]] = []
     seen: set[str] = set()
     bm25s: list[float] = []
@@ -2523,11 +2538,19 @@ def monthly_guidance(
 # already state, or treats a matching name as the answer. The check is whether
 # the injected text states the recipient, wording, decision, or day. A line
 # that only names the same person is a pointer, so the card still has to be fetched.
+# A general word such as 提醒 also floods Channel 2/3; the agent must summarise a
+# distinctive query from the latest message or confirm with the user first.
 RECALL_TRIGGER = (
     "Use facts already established in the conversation or supplied memory without "
     "fetching them again. If that context does not already state a needed historical "
     "detail, call recall_memory by topic, person, date or mem- ID. A name or date "
     "alone is a pointer, not evidence. "
+    "Query with distinctive names, objects, or original phrases such as 还餐具 or "
+    "无故缺席, not a general word alone such as 提醒, reminder, digest, or 家长. "
+    "If the latest user message is only general words, read that latest message and "
+    "summarise a distinctive query from it. If the latest message still does not "
+    "yield a distinctive query, ask the user to confirm what to look up before "
+    "calling recall_memory. "
     "Use file search on memory files only if retrieval is insufficient or the original "
     "source needs inspection. A one-line hit is not a miss: call recall_memory again "
     "with that mem- id. The opened card prints session_search session_id and "
@@ -2557,8 +2580,11 @@ TOOL_SCHEMAS = [
                 "query": {
                     "type": "string",
                     "description": (
-                        "Entity name, topic, or the user's own phrase (any "
-                        "language). A printed mem- id opens that card directly."
+                        "Distinctive entity name, object, or the user's original "
+                        "phrase (any language), not a general word alone. If the "
+                        "latest user message is only general words, summarise a "
+                        "distinctive query from that message or ask the user to "
+                        "confirm. A printed mem- id opens that card directly."
                     ),
                 },
                 "k": {"type": "integer", "default": 8},

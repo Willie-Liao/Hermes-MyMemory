@@ -5396,7 +5396,6 @@ def run_manual_phase2(
         """Close dated past cards from this session's fresh recall set only."""
         import memory_staging as staging_mod
         from recall.ids import BlockIndex
-        from recall.lexical import rebuild_lexical
         from recall.normalize import entity_key, write_entity_index
 
         key = str(session_key or "").strip()
@@ -5533,7 +5532,6 @@ def run_manual_phase2(
             wrote = True
         if wrote:
             try:
-                rebuild_lexical(root)
                 write_entity_index(root)
             except Exception:
                 pass

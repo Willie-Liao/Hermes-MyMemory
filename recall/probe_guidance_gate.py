@@ -553,7 +553,7 @@ def _mode_gate(overlay: bool) -> None:
     from recall.embed import COSINE_FLOOR
     from recall.embed_cache import _compose_embedding_text, load_cache, scale_block_id
     from recall.ids import BlockIndex
-    from recall.lexical import lexical_db_path, search_lexical
+    from recall.lexical import search_lexical
     from recall.strength import strength_value
     from recall.tools import _is_rejected
 
@@ -1112,7 +1112,7 @@ def _mode_gate(overlay: bool) -> None:
     extra_texts = [pair["text"] for pair in daily_pairs if pair["text"] not in encoded]
     if extra_texts:
         encoded.update(_encode_unique(extra_texts))
-    lexical_ok = lexical_db_path(staging).is_file()
+    lexical_ok = (staging / "daily").is_dir()
 
     def daily_rates(order_fn) -> dict[str, float | int]:
         stats = {
