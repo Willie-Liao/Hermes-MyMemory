@@ -41,6 +41,8 @@ CACHE_MIN_ENTRIES = 10
 ENCODE_BATCH = 8
 COSINE_FLOOR = 0.30
 COSINE_GAP = 0.02
+EMBED_SHORTLIST = 20
+EMBED_KEEP = 5
 MAX_LENGTH = 512
 
 _SESSION: Any = None
@@ -325,6 +327,7 @@ def rerank_embed(
     records: Sequence[BlockRecord] | None = None,
     k: int = 8,
     *_a,
+    shortlist: bool = False,
     **_k,
 ) -> list | str:
     """Cosine-rerank from the 01:00 cache so a guidance miss does not re-encode the pool.
@@ -332,12 +335,16 @@ def rerank_embed(
     A global top-k can miss this pool, and encoding those cards again blows the
     prefetch timeout even though embed-cache.json already holds the vectors.
     Live encoding remains only when the pool itself has fewer than CACHE_MIN_ENTRIES
-    cached hits. COSINE_FLOOR is a prefilter. Gap-based pruning keeps rank separation.
+    cached hits. COSINE_FLOOR is a prefilter. Gap-based pruning keeps rank separation
+    unless ``shortlist`` is set, because BGE needs neighbouring cosine scores that
+    gap pruning would otherwise collapse to rank 1.
     """
     q = str(query or "").strip()
     live = list(records or [])
     if _k.get("live") is not None and not live:
         live = list(_k["live"] or [])
+    if _k.get("shortlist"):
+        shortlist = True
     if not q or not live:
         return []
     if classify_daily_id(q) or classify_weekly_id(q) or q.startswith("mem-"):
@@ -404,8 +411,11 @@ def rerank_embed(
 
         matched.sort(key=lambda row: row[0], reverse=True)
 
-        # Gap-based pruning
-        if len(matched) >= 2 and (matched[0][0] - matched[1][0]) < COSINE_GAP:
+        # Gap-based pruning stays on for guidance. Normal recall asks for a
+        # shortlist so the pairwise reranker can still see close cosine scores.
+        if shortlist:
+            top = matched[:cap]
+        elif len(matched) >= 2 and (matched[0][0] - matched[1][0]) < COSINE_GAP:
             top = matched[:1]
         else:
             top1 = matched[0][0] if matched else 0.0

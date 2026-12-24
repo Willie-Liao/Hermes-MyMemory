@@ -776,10 +776,15 @@ def test_recall_channel_embed_when_fts_misses(staging, monkeypatch):
     monkeypatch.setattr("recall.embed._encode_texts", _stub_encode)
     monkeypatch.setattr("recall.tools._encode_texts", _stub_encode)
     monkeypatch.setattr("recall.tools._scale_embed_locate", lambda *_a, **_k: None)
+    monkeypatch.setattr(
+        "recall.tools.score_guidance_pairs",
+        lambda pairs: [float(len(pairs) - i) for i in range(len(pairs))],
+    )
     text = recall_memory("qzxnmprefersdeckstructure", staging=staging)
-    assert "channel=id" in text
-    assert "channel=embed" not in text
+    assert "channel=embed" in text
+    assert "channel=id" not in text
     assert "mem-20260616-1607-cognitive-directionality" in text
+    assert text.count("rank=") <= 5
 
 
 CASEY_ID = "mem-20260616-1607-cognitive-directionality"
@@ -970,6 +975,114 @@ def test_embed_real_peak_keeps_two(staging, monkeypatch):
     assert CASEY_ID in text
     assert HOP1 in text
     assert text.count("rank=") == 2
+
+
+def _write_embed_pool(root: Path, n: int) -> list[str]:
+    """Give embedding a pool larger than the 20-card BGE shortlist."""
+    from recall.conftest import _block
+
+    daily = root / "daily"
+    daily.mkdir(parents=True, exist_ok=True)
+    (root / "weekly").mkdir(exist_ok=True)
+    (root / "monthly").mkdir(exist_ok=True)
+    ids: list[str] = []
+    for i in range(n):
+        mid = f"mem-2026-09-01-fact-{i:012d}"
+        ids.append(mid)
+        (daily / f"pool-{i:02d}.md").write_text(
+            _block(
+                mem_id=mid,
+                type_="fact",
+                entity=f"Pool{i}",
+                body=f"pool card {i} uniquepooltoken",
+            ),
+            encoding="utf-8",
+        )
+    return ids
+
+
+def _stub_pool_encode(texts):
+    """Rank pool cards by index so cosine order is deterministic without GTE."""
+    out = []
+    for i, text in enumerate(texts):
+        if i == 0:
+            out.append([1.0, 0.0])
+            continue
+        marker = "pool card "
+        if marker in text:
+            idx = int(text.split(marker, 1)[1].split()[0])
+            out.append(_vec_for_cosine(0.90 - idx * 0.01))
+        else:
+            out.append([0.0, 1.0])
+    return out
+
+
+def test_rerank_embed_shortlist_keeps_twenty_close_scores(tmp_path, monkeypatch):
+    """BGE needs a 20-card cosine shortlist even when neighbouring scores sit inside COSINE_GAP."""
+    ids = _write_embed_pool(tmp_path, 24)
+    monkeypatch.setattr("recall.embed._encode_texts", _stub_pool_encode)
+    monkeypatch.setattr("recall.embed_cache.search_cache", lambda *_a, **_k: [])
+    monkeypatch.setattr("recall.embed_cache.load_cache", lambda: {})
+    live = BlockIndex(tmp_path).records
+    text = rerank_embed("qzxnmprefersdeckstructure", live, k=20, shortlist=True)
+    assert isinstance(text, str)
+    assert text.count("rank=") == 20
+    assert ids[0] in text
+    assert ids[19] in text
+    assert ids[20] not in text
+
+
+def test_recall_embed_reranks_twenty_candidates_to_five(tmp_path, monkeypatch):
+    """Cosine only nominates; BGE must be able to lift a later shortlist card into the top 5."""
+    ids = _write_embed_pool(tmp_path, 24)
+    seen: dict[str, int] = {"pairs": 0}
+
+    def _score(pairs):
+        seen["pairs"] = len(pairs)
+        # Reverse cosine order: last shortlist card should become rank 1.
+        return [float(i) for i in range(len(pairs))]
+
+    monkeypatch.setattr("recall.tools.embed_enabled", lambda *_a, **_k: True)
+    monkeypatch.setattr("recall.embed._encode_texts", _stub_pool_encode)
+    monkeypatch.setattr("recall.tools._encode_texts", _stub_pool_encode)
+    monkeypatch.setattr("recall.tools._scale_embed_locate", lambda *_a, **_k: None)
+    monkeypatch.setattr("recall.embed_cache.search_cache", lambda *_a, **_k: [])
+    monkeypatch.setattr("recall.embed_cache.load_cache", lambda: {})
+    monkeypatch.setattr("recall.tools.score_guidance_pairs", _score)
+    trace: dict = {}
+    text = recall_memory("qzxnmprefersdeckstructure", staging=tmp_path, _trace=trace)
+    assert seen["pairs"] == 20
+    assert "channel=embed" in text
+    assert "channel=id" not in text
+    assert text.count("rank=") == 5
+    assert ids[19] in text
+    assert ids[0] not in text
+    assert ids[20] not in text
+    assert trace["stages_ms"]["embedding"] >= 0
+    assert trace["stages_ms"]["rerank"] >= 0
+
+
+def test_recall_embed_rerank_unavailable_falls_back_to_cosine(tmp_path, monkeypatch):
+    """A missing BGE session must not turn a cosine hit into a miss."""
+    from recall.embed import GuidanceRerankError
+
+    ids = _write_embed_pool(tmp_path, 8)
+
+    def _boom(*_a, **_k):
+        raise GuidanceRerankError("unavailable", "missing")
+
+    monkeypatch.setattr("recall.tools.embed_enabled", lambda *_a, **_k: True)
+    monkeypatch.setattr("recall.embed._encode_texts", _stub_pool_encode)
+    monkeypatch.setattr("recall.tools._encode_texts", _stub_pool_encode)
+    monkeypatch.setattr("recall.tools._scale_embed_locate", lambda *_a, **_k: None)
+    monkeypatch.setattr("recall.embed_cache.search_cache", lambda *_a, **_k: [])
+    monkeypatch.setattr("recall.embed_cache.load_cache", lambda: {})
+    monkeypatch.setattr("recall.tools.score_guidance_pairs", _boom)
+    text = recall_memory("qzxnmprefersdeckstructure", staging=tmp_path)
+    assert "channel=embed" in text
+    assert ids[0] in text
+    assert text.count("rank=") <= 5
+    assert "channel=miss" not in text
 
 
 def test_guidance_mode_monthly_preference_before_procedure(staging, monkeypatch):

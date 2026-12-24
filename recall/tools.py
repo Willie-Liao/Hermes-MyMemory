@@ -25,9 +25,12 @@ from typing import Any, Mapping, Sequence
 from .edges import WEIGHT_OVERLAP, adjacency, load_edges
 from .embed import (
     COSINE_FLOOR,
+    EMBED_KEEP,
+    EMBED_SHORTLIST,
     GuidanceRerankError,
     _cosine,
     _encode_texts,
+    _passage_text,
     _project_off,
     embed_enabled,
     log_fts_miss,
@@ -823,7 +826,9 @@ def recall_memory(
 
     mode=guidance ranks monthly D/P first and falls back to daily decision/procedure
     only, so a task-shaped prefetch cannot inject events. Scale embed is skipped on
-    re-entry so a locate hop cannot loop on the same unbounded query.
+    re-entry so a locate hop cannot loop on the same unbounded query. Daily
+    embedding now returns a BGE-ranked top 5 from a 20-card cosine shortlist so a
+    paraphrase hit is not collapsed to one id card.
     """
     q = str(query or "").strip()
     root = staging_root(staging)
@@ -864,6 +869,7 @@ def recall_memory(
         stages.setdefault("lookup", 0.0)
         stages.setdefault("lexical", 0.0)
         stages.setdefault("embedding", 0.0)
+        stages.setdefault("rerank", 0.0)
         stages.setdefault("l1", 0.0)
     lookup_started = time.perf_counter()
     idx = load_entity_index(root)
@@ -968,27 +974,67 @@ def recall_memory(
                     _skip_scale_embed=True, _trace=_trace,
                 )
         live = [rec for rec in store.records if not _is_rejected(rec)]
-        reranked = rerank_embed(q, live, k=cap)
+        reranked = rerank_embed(
+            q,
+            live,
+            k=EMBED_SHORTLIST if not bounds else cap,
+            shortlist=not bounds,
+        )
         if _trace is not None:
             _trace["stages_ms"]["embedding"] = _trace["stages_ms"].get("embedding", 0) + round((time.perf_counter() - embed_started) * 1000, 3)
         if reranked:
             ids = _MEM_ID_RE.findall(str(reranked))
-            if ids and not bounds and not _skip_scale_embed:
-                hit_id = ids[0]
-                rec = store.get(hit_id) or resolve_id(hit_id, staging=root, index=store)
-                if rec:
-                    return recall_memory(
-                        rec.block_id,
-                        k=k,
-                        staging=root,
-                        scope=scope,
-                        valid_from=valid_from,
-                        index=store,
-                        mode=mode,
-                        _skip_scale_embed=True, _trace=_trace,
-                    )
             if not bounds:
-                return str(reranked)
+                cosine_by_id = {
+                    mid: float(score)
+                    for score, mid in re.findall(
+                        r"cosine=(-?\d+(?:\.\d+)?)\s+(\S+)", str(reranked)
+                    )
+                }
+                candidates: list[BlockRecord] = []
+                seen_ids: set[str] = set()
+                for mid in ids:
+                    rec = store.get(mid)
+                    if rec is None or rec.block_id in seen_ids:
+                        continue
+                    seen_ids.add(rec.block_id)
+                    candidates.append(rec)
+                    if len(candidates) >= EMBED_SHORTLIST:
+                        break
+                ranked = list(candidates)
+                rerank_started = time.perf_counter()
+                try:
+                    pair_scores = score_guidance_pairs(
+                        [(q, _passage_text(rec)) for rec in candidates]
+                    )
+                    if len(pair_scores) == len(candidates):
+                        ranked = [
+                            rec
+                            for _score, rec in sorted(
+                                zip(pair_scores, candidates),
+                                key=lambda row: row[0],
+                                reverse=True,
+                            )
+                        ]
+                except Exception:
+                    ranked = list(candidates)
+                if _trace is not None:
+                    _trace["stages_ms"]["rerank"] = round(
+                        (time.perf_counter() - rerank_started) * 1000, 3
+                    )
+                keep = ranked[:EMBED_KEEP]
+                if keep:
+                    lines = [f"## Memory / recall  channel=embed  q={q}"]
+                    for rank, rec in enumerate(keep, start=1):
+                        snippet = one_line(rec.body, 100)
+                        cosine = cosine_by_id.get(rec.block_id, 0.0)
+                        lines.append(
+                            f"- rank={rank}  cosine={cosine:.2f}  {rec.block_id}  "
+                            f"{rec.day} {iso_week(rec.day)}"
+                        )
+                        lines.append(f"  entity: {rec.entity}")
+                        lines.append(f"  one-line: {snippet}")
+                    return "\n".join(lines)
             seen_sem = {r.block_id for r in semantic}
             for mid in ids:
                 rec = store.get(mid)
