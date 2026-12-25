@@ -9,7 +9,10 @@ from __future__ import annotations
 
 import math
 import os
+import queue
 import re
+import threading
+from collections.abc import Callable
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
@@ -510,7 +513,9 @@ def stamp_recall_on_card(
 
     Chat recall used to leave staging unchanged; pytest-only apply_recall never
     flushed. Fail-open: missing card or IO error returns None and does not raise.
-    index lets one turn stamp many cards without rescanning daily/*.md each time.
+    Credit is added to the card file, not a recall-time index snapshot, so two
+    overlapping lookups cannot both write recall_n=1. index still finds the path
+    without rescanning daily/*.md for every id in one job.
     seen skips a daily id already credited in this turn, so two monthly rows
     that cite the same card add 1, not 2.
     skip_month_refresh is set while a month row is crediting its own evidence,
@@ -543,9 +548,6 @@ def stamp_recall_on_card(
     rec = store.get(mem_id)
     if rec is None or not rec.path.is_file():
         return None
-    parsed = dict(rec.parsed)
-    apply_recall(parsed, now=now, credit=credit)
-    rec.parsed.update({key: parsed.get(key) for key in OPTIONAL_FIELDS})
     try:
         text = rec.path.read_text(encoding="utf-8")
     except OSError:
@@ -553,6 +555,7 @@ def stamp_recall_on_card(
     parts: list[str] = []
     last = 0
     wrote = False
+    parsed: dict[str, Any] | None = None
     for match in _FRONTMATTER_RE.finditer(text):
         parts.append(text[last : match.start()])
         try:
@@ -560,6 +563,9 @@ def stamp_recall_on_card(
         except yaml.YAMLError:
             fm_obj = None
         if isinstance(fm_obj, dict) and str(fm_obj.get("id") or "").strip() == rec.block_id:
+            parsed = dict(fm_obj)
+            apply_recall(parsed, now=now, credit=credit)
+            rec.parsed.update({key: parsed.get(key) for key in OPTIONAL_FIELDS})
             new_fm = _upsert_optional_frontmatter(match.group(1), parsed)
             parts.append(f"---\n{new_fm}\n---\n{match.group(2)}")
             wrote = True
@@ -567,7 +573,7 @@ def stamp_recall_on_card(
             parts.append(match.group(0))
         last = match.end()
     parts.append(text[last:])
-    if not wrote:
+    if not wrote or parsed is None:
         return None
     try:
         rec.path.write_text("".join(parts), encoding="utf-8")
@@ -631,3 +637,48 @@ def should_archive_body(parsed: Mapping[str, Any], *, now: date | None = None) -
     if seen is None:
         return False
     return (today - seen).days > ARCHIVE_AGE_DAYS
+
+
+_STAMP_QUEUE: queue.Queue[Callable[[], None]] = queue.Queue()
+_STAMP_WORKER: threading.Thread | None = None
+_STAMP_WORKER_LOCK = threading.Lock()
+
+
+def enqueue_stamp_job(job: Callable[[], None]) -> None:
+    """Serialize daily-card stamp writes so two writers cannot rewrite the same file.
+
+    Chat recall used to stamp on the request thread, and guidance used a private
+    daemon. A later recall stamp and a neighbor stamp could then read-modify-write
+    the same daily frontmatter.
+    """
+    _ensure_stamp_worker()
+    _STAMP_QUEUE.put(job)
+
+
+def drain_stamp_queue() -> None:
+    """Wait until queued stamp jobs finish so tests can read recall_n after recall returns."""
+    _STAMP_QUEUE.join()
+
+
+def _ensure_stamp_worker() -> None:
+    """Keep one daemon worker so FIFO order survives overlapping recall and guidance stamps."""
+    global _STAMP_WORKER
+    with _STAMP_WORKER_LOCK:
+        if _STAMP_WORKER is not None and _STAMP_WORKER.is_alive():
+            return
+        _STAMP_WORKER = threading.Thread(
+            target=_stamp_worker, daemon=True, name="mymemory-stamp"
+        )
+        _STAMP_WORKER.start()
+
+
+def _stamp_worker() -> None:
+    """Run queued stamp jobs in enqueue order and swallow a single job failure."""
+    while True:
+        job = _STAMP_QUEUE.get()
+        try:
+            job()
+        except Exception:
+            pass
+        finally:
+            _STAMP_QUEUE.task_done()

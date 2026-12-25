@@ -485,6 +485,16 @@ def test_recall_tool_records_ordered_ids_capped_at_eight(tmp_path, monkeypatch):
             _fact_card(mem_id, "TokenFarm", f"TokenFarm row {i} unique zxqvtoken."),
             encoding="utf-8",
         )
+    neighbor = "mem-2026-07-01-fact-dddddddddddd"
+    (daily / "2026-08-01.md").write_text(
+        _fact_card(
+            ids[0],
+            "TokenFarm",
+            f"TokenFarm row 1 unique zxqvtoken cites {neighbor}.",
+            extra=f"related: [{neighbor}]\n",
+        ),
+        encoding="utf-8",
+    )
     p = _wire_provider_home(monkeypatch, tmp_path)
     text = p.handle_tool_call("recall_memory", {"query": "TokenFarm zxqvtoken", "k": 20})
     assert "mem-" in text
@@ -493,6 +503,8 @@ def test_recall_tool_records_ordered_ids_capped_at_eight(tmp_path, monkeypatch):
     assert recorded, "co-retrieved mem-ids must be stored on digest state"
     assert recorded == list(dict.fromkeys(recorded))
     assert len(recorded) <= 8
+    assert neighbor not in recorded
+    assert all(mem_id in ids for mem_id in recorded)
 
 
 def test_retrieval_set_is_session_scoped_and_expires(tmp_path, monkeypatch):

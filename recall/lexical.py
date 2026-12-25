@@ -1,8 +1,9 @@
 """Card substring scan so alias fragments hit without a SQLite FTS table.
 
 FTS5 porter unicode61 stored 还餐具提醒 as one token and never indexed aliases,
-so 还餐具 missed the cutlery card. Scanning entity, aliases, and body keeps
-Channel 3 inside recall_memory instead of an agent grep script.
+so 还餐具 missed the cutlery card. Scanning entity, aliases, body, involves, and
+participants keeps Channel 3 inside recall_memory instead of an agent grep
+script, so event cards whose names live only in those lists are not grep-only.
 """
 
 from __future__ import annotations
@@ -45,11 +46,12 @@ def search_lexical(
     db_path: Path | None = None,
     records: list[BlockRecord] | None = None,
 ) -> list[dict[str, object]]:
-    """Scan live cards so an alias fragment can hit without rebuilding .lexical.db.
+    """Scan live cards so an alias, involves, or participant fragment can hit.
 
     Rank by kept-token hits, then newer day. bm25 stays lower-is-better for
     guidance scoring that still divides by min(bm25). Callers that already hold
     a BlockIndex pass records so handle_tool does not parse every daily twice.
+    Matching includes involves and participants so event cards are not grep-only.
     """
     del tokenizer, db_path
     q = str(query or "").strip()
@@ -69,6 +71,8 @@ def search_lexical(
         raw_aliases = rec.parsed.get("entity_aliases")
         if isinstance(raw_aliases, list):
             parts.extend(str(alias or "") for alias in raw_aliases)
+        parts.extend(rec.involves)
+        parts.extend(rec.participants)
         haystack = "\n".join(parts).casefold()
         hit_count = sum(1 for token in kept_fold if token in haystack)
         scored.append((hit_count, rec.day or "", rec, haystack))

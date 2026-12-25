@@ -11,9 +11,9 @@ import re
 from typing import Any, Iterable, Sequence
 
 SCOPE_BUDGETS = {
-    "simple": {"L1": 20, "L2": 4, "L4": 1},
-    "hybrid": {"L1": 20, "L2": 4, "L3": 2, "L4": 1},
-    "complex": {"L1": 20, "L2": 8, "L3": 4, "L4": 2},
+    "simple": {"L2": 4, "L4": 1},
+    "hybrid": {"L2": 4, "L3": 2, "L4": 1},
+    "complex": {"L2": 8, "L3": 4, "L4": 2},
 }
 DEFAULT_SCOPE = "hybrid"
 _SCOPE_RE = re.compile(r"\b(simple|hybrid|complex)\b", re.I)

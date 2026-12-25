@@ -18,7 +18,6 @@ from typing import Any
 from recall.embed import _encode_texts, embed_enabled, rerank_embed
 from recall.edges import load_edges
 from recall.ids import BlockIndex, iso_week, staging_root
-from recall.l1 import search_l1
 from recall.normalize import load_entity_index
 from recall.tools import (
     BAND_RECALL_RULES,
@@ -234,9 +233,6 @@ def measure_embed_scale_latency(
         rerank_embed(FTS_MISS_Q, live, k=12)
     daily_ms = _ms(t0)
     t0 = time.perf_counter()
-    search_l1(FTS_MISS_Q, k=5, home=root.parents[1] if root.name == "staging" else None)
-    l1_ms = _ms(t0)
-    t0 = time.perf_counter()
     recall_memory(FTS_MISS_Q, staging=root)
     e2e_ms = _ms(t0)
     scales = _time_scale_helpers(root, STORY_Q)
@@ -252,7 +248,6 @@ def measure_embed_scale_latency(
         **paint,
         **scales,
         "embed_daily_ms": daily_ms,
-        "l1_ms": l1_ms,
         "recall_e2e_ms": e2e_ms,
         **{k: llm[k] for k in (
             "llm_latency_ms",
@@ -283,7 +278,6 @@ def test_embed_scale_latency_probe_writes_requested_phase(tmp_path, monkeypatch)
             "band_c_ms",
             "band_d_ms",
             "embed_daily_ms",
-            "l1_ms",
             "recall_e2e_ms",
             "llm_latency_ms",
         ):

@@ -109,7 +109,7 @@ def test_ambiguous_alias_claims_do_not_merge(tmp_path):
 def test_lookup_key_unique_reverse_alias_fragment(tmp_path):
     """A short distinctive fragment must resolve when it sits inside exactly one alias.
 
-    Without reverse matching, 还餐具 misses 还餐具提醒 and Channel 2 falls through to L1 chat.
+    Without reverse matching, 还餐具 misses 还餐具提醒 and Channel 2 returns a miss.
     """
     from recall.conftest import _block
     from recall.normalize import lookup_key

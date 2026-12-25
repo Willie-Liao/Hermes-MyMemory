@@ -78,21 +78,21 @@ def test_prefetch_stamps_each_guidance_id_once_per_session(tmp_path, monkeypatch
     assert "send the file" not in json.dumps(row)
     text = daily.joinpath("2026-08-09.md").read_text(encoding="utf-8")
     assert "recall_n" not in text
+    from recall.strength import drain_stamp_queue
+
     host.sync_turn("send the file", "done", session_id="sess-1")
-    assert host._stamp_thread is None
+    drain_stamp_queue()
     host.handle_tool_call(
         "mymemory_monthly_guidance",
         {"query": "send the file"},
         session_id="sess-1",
     )
     host.sync_turn("send the file", "done", session_id="sess-1")
-    assert host._stamp_thread is not None
-    host._stamp_thread.join(timeout=2)
+    drain_stamp_queue()
     text = daily.joinpath("2026-08-09.md").read_text(encoding="utf-8")
     assert "recall_n: 1" in text
     host.sync_turn("send the file", "done", session_id="sess-1")
-    if host._stamp_thread is not None:
-        host._stamp_thread.join(timeout=2)
+    drain_stamp_queue()
     text = daily.joinpath("2026-08-09.md").read_text(encoding="utf-8")
     assert "recall_n: 1" in text
     host.handle_tool_call(
@@ -101,7 +101,7 @@ def test_prefetch_stamps_each_guidance_id_once_per_session(tmp_path, monkeypatch
         session_id="sess-2",
     )
     host.sync_turn("send the file", "again", session_id="sess-2")
-    host._stamp_thread.join(timeout=2)
+    drain_stamp_queue()
     text = daily.joinpath("2026-08-09.md").read_text(encoding="utf-8")
     assert "recall_n: 2" in text
 

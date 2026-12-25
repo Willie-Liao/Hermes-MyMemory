@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -185,13 +186,15 @@ def test_handle_tool_remembers_source_span(tmp_path):
         "recall_memory", {"query": mem_id}, session_id="chat-a", staging=tmp_path
     )
     assert text.splitlines()[0].startswith("## Memory / block  channel=id")
-    span = recall_tools._SESSION_SPANS["chat-a"]
-    assert span == {
-        "source_session_id": "20261128_085040_50405fc0",
-        "start": 120635,
-        "end": 120734,
-        "next": 120635,
-    }
+    spans = recall_tools._SESSION_SPANS["chat-a"]
+    assert spans == [
+        {
+            "source_session_id": "20261128_085040_50405fc0",
+            "start": 120635,
+            "end": 120734,
+            "next": 120635,
+        }
+    ]
     assert "chat-b" not in recall_tools._SESSION_SPANS
     recall_memory(mem_id, staging=tmp_path)
     assert set(recall_tools._SESSION_SPANS) == {"chat-a"}
@@ -513,16 +516,23 @@ def test_post_tool_call_slides_until_end_pin(tmp_path):
         {"messages": [{"id": 120600}]},
         "chat-a",
     )
-    assert recall_tools._SESSION_SPANS["chat-a"]["next"] == 120734
+    assert recall_tools._SESSION_SPANS["chat-a"][0]["next"] == 120734
+
+
+def _printed_card_ids(text: str) -> list[str]:
+    """Read result-row ids so a related: line inside a full body cannot fake a hit."""
+    return re.findall(r"(?m)^id: (\S+)", text or "")
 
 
 def test_recall_channels(staging):
     fts = recall_memory("semicolon", staging=staging)
-    assert "channel=fts5" in fts
+    assert "channel=key_word_match" in fts
     assert SEED in fts
+    assert "Beginning:" in fts
+    assert "one-line:" not in fts
     ent = recall_memory("memory digest", staging=staging)
-    assert "channel=entity_key" in ent
-    assert "key=memorydigest" in ent
+    assert "channel=key_word_match" in ent
+    assert SEED in ent
     ident = recall_memory(SEED, staging=staging)
     assert "channel=id" in ident
     assert "Beginning:" in ident or "event body" in ident.lower()
@@ -559,16 +569,16 @@ def test_recall_bilingual_entity_queries(tmp_path):
     write_entity_index(tmp_path)
     english = recall_memory("what did we do about memory digest?", staging=tmp_path)
     chinese = recall_memory("记忆摘要相关的记忆有哪些？", staging=tmp_path)
-    assert "channel=entity_key" in english
-    assert "key=memorydigest" in english
-    assert "channel=entity_key" in chinese
-    assert "key=memorydigest" in chinese
+    assert "channel=key_word_match" in english
+    assert "channel=key_word_match" in chinese
     assert old_id in english and new_id in english
     assert old_id in chinese and new_id in chinese
+    assert "legacy Chinese-only Memory Digest card." in english
+    assert "Beginning: asked; Course: traced; Outcome: recalled." in chinese
 
 
 def test_recall_unique_alias_fragment_hits_entity_key(tmp_path):
-    """还餐具 must open the cutlery card through Channel 2, not fall through to L1 chat."""
+    """还餐具 must open the cutlery card through Channel 2, not miss after a card lookup."""
     from recall.normalize import write_entity_index
 
     daily = tmp_path / "daily"
@@ -588,8 +598,9 @@ def test_recall_unique_alias_fragment_hits_entity_key(tmp_path):
     )
     write_entity_index(tmp_path)
     text = recall_memory("还餐具", staging=tmp_path)
-    assert "channel=entity_key" in text
+    assert "channel=key_word_match" in text
     assert cutlery_id in text
+    assert "Beginning: asked to return cutlery; Course: logged; Outcome: noted." in text
 
 
 def test_recall_alias_fragment_scan_when_lookup_misses(tmp_path, monkeypatch):
@@ -614,8 +625,9 @@ def test_recall_alias_fragment_scan_when_lookup_misses(tmp_path, monkeypatch):
     write_entity_index(tmp_path)
     monkeypatch.setattr("recall.tools.lookup_key", lambda *_a, **_k: None)
     text = recall_memory("还餐具", staging=tmp_path)
-    assert "channel=fts5" in text
+    assert "channel=key_word_match" in text
     assert cutlery_id in text
+    assert "Beginning: asked to return the dishes; Course: logged; Outcome: noted." in text
 
 
 def test_expand_ppr_order_and_depth_clamp(staging):
@@ -635,6 +647,13 @@ def test_expand_ppr_order_and_depth_clamp(staging):
         assert min(pos1, pos2) < pos_o
 
 
+def _drain_stamps() -> None:
+    """Wait for FIFO stamp jobs so tests can read recall_n after chat recall returns."""
+    from recall.strength import drain_stamp_queue
+
+    drain_stamp_queue()
+
+
 def test_handle_tool_id_expands_opened_card_once(staging, tmp_path, monkeypatch):
     """Avoid duplicate usage rows for nested expansion and incidental related IDs."""
     import json
@@ -645,11 +664,12 @@ def test_handle_tool_id_expands_opened_card_once(staging, tmp_path, monkeypatch)
     trace = json.loads(rows[0])["retrieval"]
     assert [s["id"] for s in trace["selected"]] == [SEED]
     assert trace["selected"][0]["channel"] == "id"
-    assert trace["expanded_ids"] and "Obstacle" not in rows[0]
+    assert "Obstacle" not in rows[0]
     assert min(trace["stages_ms"].values()) >= 0
-    assert text.count("## Memory / expand") == 1
-    assert "Obstacle: merge slots drifted" in text
-    assert "Obstacle: extra commas in digest output" in text
+    assert "## Memory / expand" not in text
+    assert "depth=2" not in text
+    assert "Obstacle: merge slots drifted" not in text
+    assert "Obstacle: extra commas in digest output" not in text
     assert "Beginning: semicolon digest bug returned" in text
     topic = handle_tool("recall_memory", {"query": "semicolon"}, staging=staging)
     topic_rows = (tmp_path / "metrics" / "llm-usage.jsonl").read_text().splitlines()
@@ -658,6 +678,7 @@ def test_handle_tool_id_expands_opened_card_once(staging, tmp_path, monkeypatch)
     assert topic_trace["stages_ms"]["lexical"] >= 0
     assert "duration_ms" not in topic
     assert "stages_ms" not in topic
+    assert "## Memory / expand" not in topic
 
 
 def test_handle_tool_recall_then_expand(staging):
@@ -666,12 +687,14 @@ def test_handle_tool_recall_then_expand(staging):
         {"query": "semicolon digest bug"},
         staging=staging,
     )
-    assert "channel=" in text
+    assert "channel=key_word_match" in text or "channel=id" in text
     assert SEED in text
-    assert HOP1 in text and HOP2 in text
-    assert "depth=2" in text
+    assert "Beginning: semicolon digest bug returned" in text
+    assert "## Memory / expand" not in text
+    assert "depth=2" not in text
     ladder_only = recall_memory("semicolon digest bug", staging=staging)
     assert "depth=2" not in ladder_only
+    assert "## Memory / expand" not in ladder_only
 
 
 def test_handle_tool_expand_memory_is_retired(staging):
@@ -690,6 +713,24 @@ def test_handle_tool_ghost_skips_expand(staging):
     )
     assert "channel=miss" in text or "miss" in text
     assert "depth=2" not in text
+    assert "## Memory / expand" not in text
+
+
+def test_handle_tool_multi_ghost_skips_expand(staging):
+    """Several unresolved mem-ids must skip the silent expand walk like one ghost id."""
+    text = handle_tool(
+        "recall_memory",
+        {
+            "query": (
+                "mem-2099-01-01-event-DEADBEEFDEAD "
+                "mem-2099-01-02-event-DEADBEEFDEAE"
+            )
+        },
+        staging=staging,
+    )
+    assert "channel=miss" in text or "miss" in text
+    assert "depth=2" not in text
+    assert "## Memory / expand" not in text
 
 
 def test_handle_tool_entity_query_expands_listed_seeds(staging):
@@ -699,7 +740,9 @@ def test_handle_tool_entity_query_expands_listed_seeds(staging):
         staging=staging,
     )
     assert SEED in text
-    assert HOP1 in text and HOP2 in text
+    assert "channel=key_word_match" in text
+    assert "## Memory / expand" not in text
+    assert "Beginning: semicolon digest bug returned" in text
 
 
 def test_handle_tool_mixed_cjk_english(staging):
@@ -716,6 +759,7 @@ def test_handle_tool_writes_strength_fields(tmp_path, monkeypatch):
     write_fake_staging(tmp_path)
     daily = tmp_path / "daily"
     handle_tool("recall_memory", {"query": SEED}, staging=tmp_path)
+    _drain_stamps()
     text = (daily / "2026-08-12.md").read_text(encoding="utf-8")
     assert "recall_n:" in text
     assert "strength:" in text
@@ -741,12 +785,14 @@ def test_handle_tool_parses_daily_cards_once(tmp_path, monkeypatch):
 
     monkeypatch.setattr(ids, "load_blocks", _counting)
     text = handle_tool("recall_memory", {"query": _MIXED_QUERY}, staging=tmp_path)
-    assert "depth=2" in text
+    assert "## Memory / expand" not in text
+    assert "depth=2" not in text
+    _drain_stamps()
     assert calls["n"] == 1
 
 
-def test_handle_tool_expands_before_stamping(tmp_path, monkeypatch):
-    """A stamp before expand made edges.jsonl stale, so each expand rebuilt it."""
+def test_handle_tool_stamps_hits_then_expands_neighbors(tmp_path, monkeypatch):
+    """Full-hit stamps run first so neighbor credit cannot race the printed cards."""
     from recall import tools
 
     monkeypatch.setenv("RECALL_PERSIST_IN_TEST", "1")
@@ -765,9 +811,11 @@ def test_handle_tool_expands_before_stamping(tmp_path, monkeypatch):
 
     monkeypatch.setattr(tools, "expand_memory", _expand)
     monkeypatch.setattr(tools, "stamp_recall_on_card", _stamp)
-    handle_tool("recall_memory", {"query": "semicolon digest bug"}, staging=tmp_path)
+    text = handle_tool("recall_memory", {"query": "semicolon digest bug"}, staging=tmp_path)
+    assert "## Memory / expand" not in text
+    _drain_stamps()
     assert "expand" in order and "stamp" in order
-    assert order.index("stamp") > max(i for i, s in enumerate(order) if s == "expand")
+    assert order.index("stamp") < order.index("expand")
 
 
 def test_handle_tool_leaves_edges_fresh(tmp_path, monkeypatch):
@@ -775,10 +823,37 @@ def test_handle_tool_leaves_edges_fresh(tmp_path, monkeypatch):
     monkeypatch.setenv("RECALL_PERSIST_IN_TEST", "1")
     write_fake_staging(tmp_path)
     handle_tool("recall_memory", {"query": SEED}, staging=tmp_path)
+    _drain_stamps()
     edges = tmp_path / "edges.jsonl"
     assert edges.is_file()
     newest = max(p.stat().st_mtime for p in (tmp_path / "daily").glob("*.md"))
     assert edges.stat().st_mtime >= newest
+
+
+def test_handle_tool_returns_before_stamp_writes(tmp_path, monkeypatch):
+    """Chat recall must return full bodies without waiting for stamp writes."""
+    from recall.strength import enqueue_stamp_job
+
+    monkeypatch.setenv("RECALL_PERSIST_IN_TEST", "1")
+    write_fake_staging(tmp_path)
+    held: list = []
+
+    def _hold(job):
+        held.append(job)
+
+    monkeypatch.setattr("recall.strength.enqueue_stamp_job", _hold)
+    monkeypatch.setattr("recall.tools.enqueue_stamp_job", _hold, raising=False)
+    text = handle_tool("recall_memory", {"query": SEED}, staging=tmp_path)
+    assert "Beginning: semicolon digest bug returned" in text
+    assert "## Memory / expand" not in text
+    daily = (tmp_path / "daily" / "2026-08-12.md").read_text(encoding="utf-8")
+    assert "recall_n:" not in daily
+    assert held
+    for job in held:
+        job()
+    stamped = (tmp_path / "daily" / "2026-08-12.md").read_text(encoding="utf-8")
+    assert "recall_n:" in stamped
+    del enqueue_stamp_job
 
 
 _REJECTED_ID = "mem-2026-08-21-fact-dddddddddddd"
@@ -891,7 +966,7 @@ def test_recall_time_or_entity_progressively_widens_to_seven_days(tmp_path):
     assert "widen_days=7" in text
     assert DIGEST_LEGACY in text.split(CANTEEN_EVENT)[0]
     unbounded = recall_memory("Memory Digest", staging=root)
-    assert "channel=entity_key" in unbounded
+    assert "channel=key_word_match" in unbounded
     assert "widen_days=" not in unbounded
     malformed = recall_memory(
         "Memory Digest",
@@ -955,6 +1030,14 @@ def test_recall_tool_schema_exposes_optional_time_bounds():
     assert "not the week span" in props["time_from"]["description"]
     assert "not the week span" in props["time_to"]["description"]
     assert "that block's ISO start and end" not in schema["description"]
+    time_copy = " ".join(
+        [
+            schema["description"],
+            props["time_from"]["description"],
+            props["time_to"]["description"],
+        ]
+    )
+    assert "mentioned a time" in time_copy or "user mentioned" in time_copy
 
 
 def test_recall_tool_description_says_when_and_matches_headers():
@@ -985,6 +1068,8 @@ def test_recall_tool_description_says_when_and_matches_headers():
     assert "expand_memory" not in {row["name"] for row in TOOL_SCHEMAS}
     assert "expand_memory" not in RECALL_TRIGGER
     assert "expand_memory" not in desc
+    assert "related cards expand up to depth 2" not in desc
+    assert "full bodies" in desc
     for field in ("time_from", "time_to"):
         assert not re.search(
             r"(?<!\()Band [A-D]\b", schema["parameters"]["properties"][field]["description"]
@@ -1016,7 +1101,9 @@ def test_recall_channel_embed_when_fts_misses(staging, monkeypatch):
     assert "channel=embed" in text
     assert "channel=id" not in text
     assert "mem-20260616-1607-cognitive-directionality" in text
-    assert text.count("rank=") <= 5
+    assert "Casey prefers visual outlines for architecture talks." in text
+    assert "one-line:" not in text
+    assert len(_printed_card_ids(text)) <= 10
 
 
 CASEY_ID = "mem-20260616-1607-cognitive-directionality"
@@ -1264,8 +1351,8 @@ def test_rerank_embed_shortlist_keeps_twenty_close_scores(tmp_path, monkeypatch)
     assert ids[20] not in text
 
 
-def test_recall_embed_reranks_twenty_candidates_to_five(tmp_path, monkeypatch):
-    """Cosine only nominates; BGE must be able to lift a later shortlist card into the top 5."""
+def test_recall_embed_reranks_twenty_candidates_to_ten(tmp_path, monkeypatch):
+    """Cosine only nominates; BGE must be able to lift a later shortlist card into the top 10."""
     ids = _write_embed_pool(tmp_path, 24)
     seen: dict[str, int] = {"pairs": 0}
 
@@ -1283,13 +1370,18 @@ def test_recall_embed_reranks_twenty_candidates_to_five(tmp_path, monkeypatch):
     monkeypatch.setattr("recall.tools.score_guidance_pairs", _score)
     trace: dict = {}
     text = recall_memory("qzxnmprefersdeckstructure", staging=tmp_path, _trace=trace)
+    printed = _printed_card_ids(text)
     assert seen["pairs"] == 20
     assert "channel=embed" in text
     assert "channel=id" not in text
-    assert text.count("rank=") == 5
-    assert ids[19] in text
-    assert ids[0] not in text
-    assert ids[20] not in text
+    assert len(printed) == 10
+    assert ids[19] in printed
+    assert ids[10] in printed
+    assert ids[9] not in printed
+    assert ids[0] not in printed
+    assert ids[20] not in printed
+    assert "pool card 19 uniquepooltoken" in text
+    assert "one-line:" not in text
     assert trace["stages_ms"]["embedding"] >= 0
     assert trace["stages_ms"]["rerank"] >= 0
 
@@ -1313,8 +1405,9 @@ def test_recall_embed_rerank_unavailable_falls_back_to_cosine(tmp_path, monkeypa
     text = recall_memory("qzxnmprefersdeckstructure", staging=tmp_path)
     assert "channel=embed" in text
     assert ids[0] in text
-    assert text.count("rank=") <= 5
+    assert len(_printed_card_ids(text)) <= 10
     assert "channel=miss" not in text
+    assert "one-line:" not in text
 
 
 def test_guidance_mode_monthly_preference_before_procedure(staging, monkeypatch):
@@ -2139,7 +2232,7 @@ def test_scale_embed_month_locates_civil_day_before_daily(staging, monkeypatch):
     monkeypatch.setattr("recall.tools.rerank_embed", _spy_daily)
     text = recall_memory("qzxnmprefersdeckstructure", staging=staging)
     assert "channel=embed" not in text
-    assert "time_from=2026-08-03" in text or "channel=time_or" in text or "channel=l1" in text or "channel=miss" in text
+    assert "time_from=2026-08-03" in text or "channel=time_or" in text or "channel=miss" in text
     assert daily_calls, "bounded re-entry should still be allowed to try daily embed"
 
 
@@ -2159,25 +2252,52 @@ def test_scale_embed_skipped_when_time_bounds_set(staging, monkeypatch):
     assert "channel=time_or" in text or "channel=id" in text
 
 
-def test_scale_embed_dp_locates_channel_id(staging, monkeypatch):
+def test_scale_embed_dp_locates_channel_embed(staging, monkeypatch):
     monkeypatch.setattr("recall.tools.embed_enabled", lambda *_a, **_k: True)
     monkeypatch.setattr(
         "recall.tools._scale_embed_locate",
         lambda *_a, **_k: ("id", "mem-20260616-1607-cognitive-directionality"),
     )
     text = recall_memory("qzxnmprefersdeckstructure", staging=staging)
-    assert "channel=id" in text
+    assert "channel=embed" in text
+    assert "channel=id" not in text
     assert "mem-20260616-1607-cognitive-directionality" in text
-    assert "channel=embed" not in text
+    assert "Casey prefers visual outlines for architecture talks." in text
+    assert "one-line:" not in text
 
 
-def test_embed_all_scales_miss_falls_to_l1_or_miss(staging, monkeypatch):
+def test_embed_all_scales_miss_returns_channel_miss(staging, tmp_path, monkeypatch):
+    """A card and embed miss must return channel=miss even when state.db still has the words."""
+    import sqlite3
+    from datetime import datetime, timezone
+
+    home = tmp_path / "hermes-home"
+    home.mkdir()
+    db = home / "state.db"
+    con = sqlite3.connect(db)
+    con.execute(
+        "CREATE TABLE messages ("
+        "id INTEGER PRIMARY KEY, role TEXT, content TEXT, timestamp REAL, active INTEGER)"
+    )
+    con.execute(
+        "CREATE VIRTUAL TABLE messages_fts USING fts5(content, content=messages, content_rowid=id)"
+    )
+    ts = datetime(2026, 8, 12, tzinfo=timezone.utc).timestamp()
+    con.execute(
+        "INSERT INTO messages (id, role, content, timestamp, active) VALUES (?, ?, ?, ?, ?)",
+        (1, "user", "qzxnmprefersdeckstructure exact chat wording", ts, 1),
+    )
+    con.execute("INSERT INTO messages_fts(rowid, content) SELECT id, content FROM messages")
+    con.commit()
+    con.close()
+    monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setattr("recall.tools.embed_enabled", lambda *_a, **_k: True)
     monkeypatch.setattr("recall.tools._scale_embed_locate", lambda *_a, **_k: None)
     monkeypatch.setattr("recall.tools.rerank_embed", lambda *_a, **_k: [])
     text = recall_memory("qzxnmprefersdeckstructure", staging=staging)
     assert "channel=embed" not in text
-    assert "channel=l1" in text or "channel=miss" in text
+    assert "channel=miss" in text
+    assert "exact chat wording" not in text
 
 
 def _dp_card(root: Path, mem_id: str, type_: str, *, recall_n: float = 0, last: str = "") -> None:
@@ -2236,7 +2356,9 @@ def test_daily_guidance_splits_six_and_spills_to_decisions(tmp_path, monkeypatch
     assert all(hit["id"] in text and hit["rank"] is not None for hit in trace["selected"])
     for rank, row in enumerate(rows, 1):
         row.update(rank=rank, day="2026-08-01")
-    assert recall_memory("balance", staging=tmp_path).count("bm25=") > 4
+    normal = recall_memory("balance", staging=tmp_path)
+    assert "channel=key_word_match" in normal
+    assert len(_printed_card_ids(normal)) > 4
 
 
 def test_daily_guidance_tops_up_the_short_kind(tmp_path, monkeypatch):
@@ -2964,7 +3086,17 @@ def test_recall_credits_every_hit_and_partial_neighbors(tmp_path, monkeypatch):
             _block(mem_id=mid, type_="fact", entity="N", body="n", extra=extra),
             encoding="utf-8",
         )
-    found = "\n".join(f"- {mid}  2026-08-06  fact  body" for mid in hits)
+    found = (
+        "## Memory / recall  channel=key_word_match  q=anything\n"
+        + "\n".join(
+            f"## Memory / block  channel=key_word_match  file=daily/{mid[-6:]}.md\n"
+            f"id: {mid}\n"
+            f"related: [{neighbor}, {two_hop}]\n"
+            "---\n"
+            f"body cites {neighbor} and {two_hop}\n"
+            for mid in hits
+        )
+    )
     blob = (
         "## Memory / expand  seed=x  depth=2\n"
         f"- π=0.20  {neighbor}  2026-08-06\n"
@@ -2985,7 +3117,9 @@ def test_recall_credits_every_hit_and_partial_neighbors(tmp_path, monkeypatch):
         }
 
     monkeypatch.setattr("recall.tools.adjacency", _adj)
-    _recall_then_expand("anything", staging=tmp_path)
+    text = _recall_then_expand("anything", staging=tmp_path)
+    assert "## Memory / expand" not in text
+    _drain_stamps()
     from recall.ids import BlockIndex
 
     store = BlockIndex(tmp_path)
@@ -2998,6 +3132,17 @@ def test_recall_credits_every_hit_and_partial_neighbors(tmp_path, monkeypatch):
     assert abs(float(neighbor_row["recall_n"]) - 1.25) < 1e-9
     assert str(neighbor_row["last_recall_at"])[:10] == "2020-01-01"
     assert "recall_n" not in store.get(two_hop).parsed
+
+
+def test_stamp_queue_runs_jobs_in_enqueue_order():
+    """Two overlapping stamp jobs must write in FIFO order, not race the same daily file."""
+    from recall.strength import drain_stamp_queue, enqueue_stamp_job
+
+    order: list[str] = []
+    enqueue_stamp_job(lambda: order.append("first"))
+    enqueue_stamp_job(lambda: order.append("second"))
+    drain_stamp_queue()
+    assert order == ["first", "second"]
 
 
 def test_ack_guidance_returns_miss_without_encoding(tmp_path, monkeypatch):
@@ -3299,4 +3444,469 @@ def test_guidance_reranker_reuses_one_session_and_rejects_a_bad_batch(tmp_path, 
         raised = getattr(exc, "status", "") == "malformed"
     assert raised
     reset_guidance_reranker()
+
+
+def _write_two_span_cards(tmp_path: Path) -> tuple[str, str]:
+    """Two live cards with different source sessions so a later search can target either pin."""
+    daily = tmp_path / "daily"
+    daily.mkdir(parents=True, exist_ok=True)
+    (tmp_path / "weekly").mkdir(exist_ok=True)
+    (tmp_path / "monthly").mkdir(exist_ok=True)
+    first = "mem-2026-12-16-event-aaaaaaaaaaaa"
+    second = "mem-2026-12-17-event-bbbbbbbbbbbb"
+    (daily / "2026-12-16.md").write_text(
+        "---\n"
+        f"id: {first}\n"
+        "type: event\n"
+        "entity: SpanTopic\n"
+        "confidence: high\n"
+        "status: candidate\n"
+        "sources: [session sess-first#100-150]\n"
+        "---\n"
+        "Beginning: first span card; Course: logged; Outcome: noted.\n",
+        encoding="utf-8",
+    )
+    (daily / "2026-12-17.md").write_text(
+        "---\n"
+        f"id: {second}\n"
+        "type: event\n"
+        "entity: SpanTopic\n"
+        "confidence: high\n"
+        "status: candidate\n"
+        "sources: [session sess-second#200-250]\n"
+        "---\n"
+        "Beginning: second span card; Course: logged; Outcome: noted.\n",
+        encoding="utf-8",
+    )
+    return first, second
+
+
+def test_key_word_match_stores_every_printed_source_span(tmp_path):
+    """A multi-card keyword recall must keep every printed range for later session_search."""
+    from recall import tools as recall_tools
+
+    recall_tools._SESSION_SPANS.clear()
+    first, second = _write_two_span_cards(tmp_path)
+    text = handle_tool(
+        "recall_memory", {"query": "SpanTopic"}, session_id="chat-a", staging=tmp_path
+    )
+    assert "channel=key_word_match" in text
+    assert first in text and second in text
+    assert "session_id=sess-first around_message_id=100 until_message_id=150" in text
+    assert "session_id=sess-second around_message_id=200 until_message_id=250" in text
+    assert "Beginning: first span card;" in text
+    assert "Beginning: second span card;" in text
+    spans = recall_tools._SESSION_SPANS["chat-a"]
+    assert [row["source_session_id"] for row in spans] == ["sess-second", "sess-first"]
+    targeted = recall_tools.pre_tool_call(
+        "session_search",
+        {"session_id": "sess-second", "around_message_id": 200},
+        "chat-a",
+    )
+    assert targeted is None or targeted["args"].get("session_id", "sess-second") == "sess-second"
+    if targeted is not None:
+        assert targeted["args"].get("around_message_id", 200) == 200
+    bare = recall_tools.pre_tool_call("session_search", {"query": "wording"}, "chat-a")
+    assert bare is not None
+    assert bare["args"]["session_id"] == "sess-second"
+    assert bare["args"]["around_message_id"] == 200
+    recall_tools.post_tool_call(
+        "session_search",
+        {"session_id": "sess-second", "around_message_id": 200},
+        {"messages": [{"id": 200}, {"id": 210}]},
+        "chat-a",
+    )
+    spans = recall_tools._SESSION_SPANS["chat-a"]
+    by_source = {row["source_session_id"]: row for row in spans}
+    assert by_source["sess-second"]["next"] == 210
+    assert by_source["sess-first"]["next"] == 100
+    miss = handle_tool(
+        "recall_memory",
+        {"query": "mem-2026-12-18-event-cccccccccccc"},
+        session_id="chat-miss",
+        staging=tmp_path,
+    )
+    assert "channel=miss" in miss
+    assert "chat-miss" not in recall_tools._SESSION_SPANS
+
+
+def test_embed_and_time_or_print_and_store_source_spans(tmp_path, monkeypatch):
+    """Embed and time-window hits must print each card's pins and store every range."""
+    from recall import tools as recall_tools
+
+    recall_tools._SESSION_SPANS.clear()
+    first, second = _write_two_span_cards(tmp_path)
+
+    def _stub_encode(texts):
+        return [[1.0, 0.0] for _text in texts]
+
+    monkeypatch.setattr("recall.tools.embed_enabled", lambda *_a, **_k: True)
+    monkeypatch.setattr("recall.embed._encode_texts", _stub_encode)
+    monkeypatch.setattr("recall.tools._encode_texts", _stub_encode)
+    monkeypatch.setattr("recall.tools._scale_embed_locate", lambda *_a, **_k: None)
+    monkeypatch.setattr("recall.embed_cache.search_cache", lambda *_a, **_k: [])
+    monkeypatch.setattr("recall.embed_cache.load_cache", lambda: {})
+    monkeypatch.setattr("recall.tools.score_guidance_pairs", lambda pairs: [1.0 for _ in pairs])
+    embed = handle_tool(
+        "recall_memory",
+        {"query": "qzxnmprefersdeckstructure"},
+        session_id="chat-embed",
+        staging=tmp_path,
+    )
+    assert "channel=embed" in embed
+    assert first in embed and second in embed
+    assert "session_id=sess-first around_message_id=100 until_message_id=150" in embed
+    assert "session_id=sess-second around_message_id=200 until_message_id=250" in embed
+    assert "Beginning: first span card;" in embed
+    assert "Beginning: second span card;" in embed
+    assert len(recall_tools._SESSION_SPANS["chat-embed"]) == 2
+
+    timed = handle_tool(
+        "recall_memory",
+        {
+            "query": "SpanTopic",
+            "time_from": "2026-12-16",
+            "time_to": "2026-12-17",
+        },
+        session_id="chat-time",
+        staging=tmp_path,
+    )
+    assert "channel=time_or" in timed
+    assert "session_id=sess-first around_message_id=100 until_message_id=150" in timed
+    assert "session_id=sess-second around_message_id=200 until_message_id=250" in timed
+    assert "Beginning: first span card;" in timed
+    assert "Beginning: second span card;" in timed
+    assert len(recall_tools._SESSION_SPANS["chat-time"]) == 2
+
+
+def _write_keyword_staging(root: Path, cards: list[dict]) -> Path:
+    """Write one daily file per card so keyword recall can prove union, order, and cap."""
+    daily = root / "daily"
+    daily.mkdir(parents=True, exist_ok=True)
+    (root / "weekly").mkdir(exist_ok=True)
+    (root / "monthly").mkdir(exist_ok=True)
+    for card in cards:
+        extra = card.get("extra") or ""
+        text = _block(
+            mem_id=card["id"],
+            type_=card.get("type", "fact"),
+            entity=card.get("entity", "Topic"),
+            body=card["body"],
+            extra=extra,
+        )
+        if card.get("rejected"):
+            text = text.replace("status: candidate\n", "status: rejected\n", 1)
+        (daily / f"{card['day']}.md").write_text(text, encoding="utf-8")
+    return root
+
+
+def test_key_word_match_returns_uncapped_full_bodies(tmp_path):
+    """Chat recall must return every live keyword hit with the full body, not a 12-stub page."""
+    cards = []
+    for i in range(13):
+        cards.append(
+            {
+                "id": f"mem-2026-12-{i+1:02d}-fact-{i:012d}",
+                "day": f"2026-12-{i+1:02d}",
+                "entity": "UncappedTopic",
+                "body": f"Factual: uncappedtoken body {i} with Beginning: full card {i}.",
+            }
+        )
+    _write_keyword_staging(tmp_path, cards)
+    text = recall_memory("uncappedtoken", staging=tmp_path)
+    printed = _printed_card_ids(text)
+    assert "channel=key_word_match" in text
+    assert len(printed) == 13
+    assert "one-line:" not in text
+    assert "Beginning: full card 0." in text
+    assert "Beginning: full card 12." in text
+
+
+def test_key_word_match_hits_involves_and_participants_only(tmp_path):
+    """Names that live only in involves or participants must still return the full card."""
+    involves_id = "mem-2026-12-19-fact-111111111111"
+    participant_id = "mem-2026-12-18-event-ffffffffffff"
+    daily = tmp_path / "daily"
+    daily.mkdir()
+    (tmp_path / "weekly").mkdir()
+    (tmp_path / "monthly").mkdir()
+    (daily / "2026-12-19.md").write_text(
+        _block(
+            mem_id=involves_id,
+            type_="fact",
+            entity="Seating chart",
+            body="Factual: the chart was updated after lunch.",
+            extra="involves:\n  - entity: NiaInvolvesOnly\n    role: student\n",
+        ),
+        encoding="utf-8",
+    )
+    (daily / "2026-12-18.md").write_text(
+        _block(
+            mem_id=participant_id,
+            type_="event",
+            entity="Classroom incident",
+            body="Beginning: logged a seating dispute; Course: noted; Outcome: closed.",
+            extra=(
+                "participants:\n"
+                "  - entity: User\n"
+                "    role: requester\n"
+                "  - entity: NiaParticipantOnly\n"
+                "    role: student\n"
+            ),
+        ),
+        encoding="utf-8",
+    )
+    involves = recall_memory("NiaInvolvesOnly", staging=tmp_path)
+    participants = recall_memory("NiaParticipantOnly", staging=tmp_path)
+    assert "channel=key_word_match" in involves
+    assert involves_id in involves
+    assert "Factual: the chart was updated after lunch." in involves
+    assert "channel=key_word_match" in participants
+    assert participant_id in participants
+    assert "Beginning: logged a seating dispute; Course: noted; Outcome: closed." in participants
+
+
+def test_key_word_match_orders_newer_day_then_strength(tmp_path):
+    """Newer day prints first; same-day cards compare live strength, missing strength as 0."""
+    older = "mem-2026-12-10-fact-aaaaaaaaaaaa"
+    newer_weak = "mem-2026-12-16-fact-bbbbbbbbbbbb"
+    newer_strong = "mem-2026-12-16-fact-cccccccccccc"
+    daily = tmp_path / "daily"
+    daily.mkdir()
+    (tmp_path / "weekly").mkdir()
+    (tmp_path / "monthly").mkdir()
+    (daily / "2026-12-10.md").write_text(
+        _block(
+            mem_id=older,
+            type_="fact",
+            entity="Picnic",
+            body="Factual: older picnic blanket packed.",
+            extra="recall_n: 9\nfirst_seen: '2026-12-10'\nimportance: 5\n",
+        ),
+        encoding="utf-8",
+    )
+    (daily / "2026-12-16.md").write_text(
+        _block(
+            mem_id=newer_weak,
+            type_="fact",
+            entity="Picnic",
+            body="Factual: newer weak picnic basket packed.",
+        )
+        + "\n"
+        + _block(
+            mem_id=newer_strong,
+            type_="fact",
+            entity="Picnic",
+            body="Factual: newer strong picnic hamper packed.",
+            extra="recall_n: 8\nfirst_seen: '2026-12-16'\nlast_recall_at: '2026-12-16'\nimportance: 5\n",
+        ),
+        encoding="utf-8",
+    )
+    text = recall_memory("picnic", staging=tmp_path)
+    printed = _printed_card_ids(text)
+    assert printed[:3] == [newer_strong, newer_weak, older]
+
+
+def test_recall_opens_every_exact_id_in_query(tmp_path):
+    """A query of several mem- ids must open every found card in query order."""
+    first = "mem-2026-12-11-fact-aaaaaaaaaaaa"
+    second = "mem-2026-12-12-fact-bbbbbbbbbbbb"
+    daily = tmp_path / "daily"
+    daily.mkdir()
+    (tmp_path / "weekly").mkdir()
+    (tmp_path / "monthly").mkdir()
+    (daily / "2026-12-11.md").write_text(
+        _block(mem_id=first, type_="fact", entity="Alpha", body="Factual: first opened card."),
+        encoding="utf-8",
+    )
+    (daily / "2026-12-12.md").write_text(
+        _block(mem_id=second, type_="fact", entity="Beta", body="Factual: second opened card."),
+        encoding="utf-8",
+    )
+    single = recall_memory(first, staging=tmp_path)
+    both = recall_memory(f"{first} {second}", staging=tmp_path)
+    partial = recall_memory(f"{first} mem-2026-12-13-fact-cccccccccccc", staging=tmp_path)
+    missing = recall_memory(
+        "mem-2026-12-13-fact-cccccccccccc mem-2026-12-14-fact-dddddddddddd",
+        staging=tmp_path,
+    )
+    dup = recall_memory(f"{first} {first}", staging=tmp_path)
+    assert "channel=id" in single
+    assert single.count("## Memory / block") == 1
+    assert "Factual: first opened card." in single
+    assert "channel=id" in both
+    assert _printed_card_ids(both) == [first, second]
+    assert "Factual: first opened card." in both
+    assert "Factual: second opened card." in both
+    assert first in partial
+    assert "channel=miss" in partial or "miss" in partial
+    assert "channel=miss" in missing
+    assert dup.count(f"id: {first}") == 1
+
+
+def test_time_or_prints_full_bodies(tmp_path):
+    """A bounded recall must print the same full card bodies as keyword hits."""
+    root = _clocked_time_staging(tmp_path)
+    text = recall_memory(
+        "Memory Digest",
+        time_from="2026-08-10",
+        time_to="2026-08-10",
+        staging=root,
+    )
+    assert "channel=time_or" in text
+    assert "Memory Digest plugin shipped in June." in text
+    assert "id: " in text
+    assert "one-line:" not in text
+
+
+def test_embed_prints_decision_full_body(tmp_path, monkeypatch):
+    """Chat embed keep must print a decision card with its full body, not a stub."""
+    decision_id = "mem-2026-08-17-decision-A4E9C8CBE86B"
+    daily = tmp_path / "daily"
+    daily.mkdir()
+    (tmp_path / "weekly").mkdir()
+    (tmp_path / "monthly").mkdir()
+    (daily / "2026-08-17.md").write_text(
+        _block(
+            mem_id=decision_id,
+            type_="decision",
+            entity="User",
+            body="Decision: user prefers concise review summaries.",
+            extra="kind: Decision\nsubject: user\nruling: prefers concise summaries\n",
+        ),
+        encoding="utf-8",
+    )
+
+    def _stub_encode(texts):
+        return [[1.0, 0.0] for _text in texts]
+
+    monkeypatch.setattr("recall.tools.embed_enabled", lambda *_a, **_k: True)
+    monkeypatch.setattr("recall.embed._encode_texts", _stub_encode)
+    monkeypatch.setattr("recall.tools._encode_texts", _stub_encode)
+    monkeypatch.setattr("recall.tools._scale_embed_locate", lambda *_a, **_k: None)
+    monkeypatch.setattr("recall.embed_cache.search_cache", lambda *_a, **_k: [])
+    monkeypatch.setattr("recall.embed_cache.load_cache", lambda: {})
+    monkeypatch.setattr(
+        "recall.tools.score_guidance_pairs",
+        lambda pairs: [1.0 for _ in pairs],
+    )
+    text = recall_memory("qzxnmprefersdeckstructure", staging=tmp_path)
+    assert "channel=embed" in text
+    assert decision_id in text
+    assert "Decision: user prefers concise review summaries." in text
+    assert "one-line:" not in text
+
+
+def test_handle_tool_mixed_cjk_english_prints_each_card_once(tmp_path):
+    """A bilingual query must not reprint the same full card once per script chunk.
+
+    Chat recall now dumps the whole body, so joining every _script_queries hit
+    would triple a WeChat page that already found the card on the glued string.
+    """
+    daily = tmp_path / "daily"
+    daily.mkdir(parents=True)
+    (tmp_path / "weekly").mkdir()
+    (tmp_path / "monthly").mkdir()
+    mem_id = "mem-2026-12-16-event-aaaaaaaaaaaa"
+    (daily / "2026-12-16.md").write_text(
+        "---\n"
+        f"id: {mem_id}\n"
+        "type: event\n"
+        "entity: 爱德华 Edward\n"
+        "confidence: high\n"
+        "status: candidate\n"
+        "sources: [session sess-mix#10-20]\n"
+        "---\n"
+        "Beginning: met Edward; Course: talked; Outcome: noted.\n",
+        encoding="utf-8",
+    )
+    text = handle_tool(
+        "recall_memory",
+        {"query": "爱德华 Edward"},
+        session_id="chat-mix",
+        staging=tmp_path,
+    )
+    assert text.count(f"id: {mem_id}") == 1
+    assert "Beginning: met Edward;" in text
+    assert "## Memory / expand" not in text
+
+
+def test_script_split_miss_then_hit_still_stores_source_span(tmp_path, monkeypatch):
+    """A miss on the glued query must not drop pins printed by a later script chunk.
+
+    session_search copies stored ranges; skipping the store because the first
+    header is channel=miss would leave the hit card's transcript unreachable.
+    """
+    from recall import tools as recall_tools
+
+    daily = tmp_path / "daily"
+    daily.mkdir(parents=True)
+    (tmp_path / "weekly").mkdir()
+    (tmp_path / "monthly").mkdir()
+    mem_id = "mem-2026-12-16-fact-bbbbbbbbbbbb"
+    (daily / "2026-12-16.md").write_text(
+        "---\n"
+        f"id: {mem_id}\n"
+        "type: fact\n"
+        "entity: 还餐具\n"
+        "confidence: high\n"
+        "status: candidate\n"
+        "sources: [session sess-zh#10-12]\n"
+        "---\n"
+        "还餐具 to the canteen.\n",
+        encoding="utf-8",
+    )
+    real = recall_tools.recall_memory
+
+    def _miss_glued(query, *args, **kwargs):
+        if str(query) == "还餐具abc":
+            return "## Memory / recall  channel=miss  q=还餐具abc\n"
+        return real(query, *args, **kwargs)
+
+    monkeypatch.setattr(recall_tools, "recall_memory", _miss_glued)
+    recall_tools._SESSION_SPANS.clear()
+    text = handle_tool(
+        "recall_memory",
+        {"query": "还餐具abc"},
+        session_id="chat-mix2",
+        staging=tmp_path,
+    )
+    assert mem_id in text
+    assert "session_id=sess-zh around_message_id=10 until_message_id=12" in text
+    spans = recall_tools._SESSION_SPANS["chat-mix2"]
+    assert spans == [
+        {
+            "source_session_id": "sess-zh",
+            "start": 10,
+            "end": 12,
+            "next": 10,
+        }
+    ]
+
+
+def test_overlapping_recalls_increment_recall_n_twice(tmp_path, monkeypatch):
+    """Two chat recalls that parse before either stamp must persist recall_n=2.
+
+    FIFO stops torn writes; a stamp that increments the recall-time BlockIndex
+    snapshot would write 1 twice and lose a hit.
+    """
+    monkeypatch.setenv("RECALL_PERSIST_IN_TEST", "1")
+    write_fake_staging(tmp_path)
+    from recall import tools as recall_tools
+    from recall.strength import drain_stamp_queue, enqueue_stamp_job
+
+    held: list = []
+
+    def _hold(job):
+        held.append(job)
+
+    monkeypatch.setattr(recall_tools, "enqueue_stamp_job", _hold)
+    handle_tool("recall_memory", {"query": SEED}, staging=tmp_path)
+    handle_tool("recall_memory", {"query": SEED}, staging=tmp_path)
+    assert len(held) == 4
+    for job in held:
+        enqueue_stamp_job(job)
+    drain_stamp_queue()
+    parsed = BlockIndex(tmp_path).get(SEED).parsed
+    assert float(parsed["recall_n"]) == 2.0
 

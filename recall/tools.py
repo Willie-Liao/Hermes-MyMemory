@@ -1,7 +1,8 @@
-"""recall_memory (channel ladder) with an internal depth≤2 PPR walk.
+"""recall_memory (channel ladder) with a silent depth≤2 PPR walk for neighbor stamps.
 
-The chat surface is one tool: related cards expand inside recall so the model
-cannot skip the find. Fail-open to date sort when the subgraph is a clique.
+The chat surface is one tool: keyword lookup returns matching cards with full
+bodies. Expand still walks related cards so neighbor credit can land, but that
+walk is not appended to the tool result.
 """
 
 from __future__ import annotations
@@ -50,12 +51,12 @@ from .ids import (
     resolve_id,
     staging_root,
 )
-from .l1 import search_l1
 from .lexical import search_lexical
 from .normalize import entity_key, load_entity_index, lookup_key
-from .policy import DEFAULT_SCOPE, SCOPE_BUDGETS
+from .policy import DEFAULT_SCOPE
 from .strength import (
     apply_recall,
+    enqueue_stamp_job,
     neighbor_credits,
     should_drop_from_prefetch,
     stamp_recall_on_card,
@@ -405,8 +406,8 @@ _SEARCH_CHOICE = (
     "Do not call session_search unless you want the transcript. "
     "A session_search call must use"
 )
-# Hermes chat id -> pins printed on the last id card. A miss never writes here.
-_SESSION_SPANS: dict[str, dict[str, Any]] = {}
+# Hermes chat id -> every pin printed on the last recall. A miss never writes here.
+_SESSION_SPANS: dict[str, list[dict[str, Any]]] = {}
 _SEARCH_HOOKS_REGISTERED = False
 
 
@@ -437,15 +438,17 @@ def _session_search_line(rec: BlockRecord) -> str:
     return ""
 
 
-def format_id_block(rec: BlockRecord) -> str:
-    """Paged-in daily YAML — Channel 1 returns the card, not a summary.
+def format_id_block(rec: BlockRecord, *, channel: str = "id") -> str:
+    """Paged-in daily YAML so a keyword or embed hit can print the same card as Channel 1.
 
     Exact-id lookup is the audit door: include status/valid_to/rejected_reason
     so a rejected card remains inspectable after default recall hides it.
+    Keyword, embed, and time_or hits reuse this dump under their own channel
+    so the agent does not reopen the mem- id just to read the body or pins.
     """
     rel = rec.parsed.get("related")
     lines = [
-        f"## Memory / block  channel=id  file=daily/{rec.path.name}",
+        f"## Memory / block  channel={channel}  file=daily/{rec.path.name}",
         f"id: {rec.block_id}",
         f"type: {rec.item_type}",
         f"entity: {rec.entity}",
@@ -784,6 +787,47 @@ def _rank_or_union(
     return out
 
 
+def _live_strength(rec: BlockRecord) -> float:
+    """Score a live card so same-day keyword hits can sort without a stored strength field.
+
+    Missing recall_n or first_seen must sort as 0 rather than drop the card.
+    """
+    parsed = rec.parsed
+    try:
+        importance = int(parsed.get("importance") or 3)
+    except (TypeError, ValueError):
+        importance = 3
+    return strength_value(
+        recall_n=float(parsed.get("recall_n") or 0.0),
+        first_seen=parsed.get("first_seen") or parsed.get("valid_from"),
+        last_recall_at=parsed.get("last_recall_at"),
+        importance=importance,
+    )
+
+
+def _sort_day_then_strength(recs: Sequence[BlockRecord]) -> list[BlockRecord]:
+    """Print newer day first, then higher live strength, so chat recall matches the plan order."""
+    return sorted(
+        recs,
+        key=lambda rec: (rec.day or "", _live_strength(rec)),
+        reverse=True,
+    )
+
+
+def _format_full_hits(
+    query: str,
+    recs: Sequence[BlockRecord],
+    *,
+    channel: str,
+    header_extra: str = "",
+) -> str:
+    """Dump every hit as YAML plus pins so chat recall does not need a second id open."""
+    lines = [f"## Memory / recall  channel={channel}  q={query}{header_extra}"]
+    for rec in recs:
+        lines.append(format_id_block(rec, channel=channel))
+    return "\n".join(lines)
+
+
 def _format_time_or(
     query: str,
     recs: Sequence[BlockRecord],
@@ -791,21 +835,19 @@ def _format_time_or(
     lo: datetime,
     hi: datetime,
     widen_days: int,
-    cap: int,
+    cap: int | None = None,
 ) -> str:
-    """Surface the applied window so the agent can tell a widened hit from an exact day."""
-    lines = [
-        (
-            f"## Memory / recall  channel=time_or  q={query}  "
-            f"time_from={lo.isoformat()}  time_to={hi.isoformat()}  "
-            f"widen_days={widen_days}"
-        )
-    ]
-    for rec in recs[:cap]:
-        lines.append(
-            f"- {rec.block_id}  {rec.day} {_week(rec)}  {rec.item_type}  {one_line(rec.body, 80)}"
-        )
-    return "\n".join(lines)
+    """Surface the applied window so the agent can tell a widened hit from an exact day.
+
+    Chat time queries print every hit's full body; a stub would hide the card
+    the agent already asked this tool to open.
+    """
+    del cap
+    extra = (
+        f"  time_from={lo.isoformat()}  time_to={hi.isoformat()}  "
+        f"widen_days={widen_days}"
+    )
+    return _format_full_hits(query, recs, channel="time_or", header_extra=extra)
 
 
 def recall_memory(
@@ -828,8 +870,9 @@ def recall_memory(
     mode=guidance ranks monthly D/P first and falls back to daily decision/procedure
     only, so a task-shaped prefetch cannot inject events. Scale embed is skipped on
     re-entry so a locate hop cannot loop on the same unbounded query. Daily
-    embedding now returns a BGE-ranked top 5 from a 20-card cosine shortlist so a
-    paraphrase hit is not collapsed to one id card.
+    embedding now returns a BGE-ranked top 10 from a 20-card cosine shortlist so a
+    paraphrase hit is not collapsed to one id card. Normal chat recall returns
+    every live key_word_match hit with the full body so grep and recall agree.
     """
     q = str(query or "").strip()
     root = staging_root(staging)
@@ -837,20 +880,36 @@ def recall_memory(
     store = index or BlockIndex(root)
     if _trace is not None and index is None:
         _trace.setdefault("stages_ms", {})["index"] = round((time.perf_counter() - started) * 1000, 3)
-    budget = SCOPE_BUDGETS.get(scope, SCOPE_BUDGETS[DEFAULT_SCOPE])
     # Finder k is the tool cap. Hybrid L2=4 is a prefetch budget; clamping here
     # hid the 08-12 cluster at ranks 53–55 of memorydigest.
     cap = max(12, int(k))
 
-    id_hits = _MEM_ID_RE.findall(q)
-    if id_hits and (
-        classify_daily_id(id_hits[0])
-        or classify_weekly_id(id_hits[0])
-        or q == id_hits[0]
-    ):
-        rec = resolve_id(id_hits[0], staging=root, index=store)
-        if rec:
-            return format_id_block(rec)
+    id_hits: list[str] = []
+    seen_ids: set[str] = set()
+    for mid in _MEM_ID_RE.findall(q):
+        if mid in seen_ids:
+            continue
+        if classify_daily_id(mid) or classify_weekly_id(mid) or q == mid:
+            seen_ids.add(mid)
+            id_hits.append(mid)
+    if id_hits:
+        opened: list[str] = []
+        missing: list[str] = []
+        for mid in id_hits:
+            rec = resolve_id(mid, staging=root, index=store)
+            if rec:
+                opened.append(format_id_block(rec))
+            else:
+                missing.append(mid)
+        if opened and not missing and len(opened) == 1:
+            return opened[0]
+        if opened:
+            lines = [f"## Memory / recall  channel=id  q={q}"]
+            lines.extend(opened)
+            for mid in missing:
+                lines.append(f"miss: {mid}")
+            return "\n".join(lines)
+        return f"## Memory / recall  channel=miss  q={q}\n"
 
     if str(mode or "normal").strip().casefold() == "guidance":
         return _guidance_recall(q, k=cap, staging=root, store=store, history=history, trace=_trace)
@@ -871,7 +930,6 @@ def recall_memory(
         stages.setdefault("lexical", 0.0)
         stages.setdefault("embedding", 0.0)
         stages.setdefault("rerank", 0.0)
-        stages.setdefault("l1", 0.0)
     lookup_started = time.perf_counter()
     idx = load_entity_index(root)
     key = lookup_key(q, idx) or entity_key(q)
@@ -879,69 +937,35 @@ def recall_memory(
     if _trace is not None:
         _trace["stages_ms"]["lookup"] = round((time.perf_counter() - lookup_started) * 1000, 3)
     lexical_started = time.perf_counter()
-    fts = search_lexical(q, k=cap, staging=root, records=store.records)
+    uncapped = max(len(store.records), 1)
+    fts = search_lexical(q, k=uncapped, staging=root, records=store.records)
     if not fts and node:
         surface = str(node.get("canonical") or key or "")
         if surface and surface != q:
-            fts = search_lexical(surface, k=cap, staging=root, records=store.records)
+            fts = search_lexical(surface, k=uncapped, staging=root, records=store.records)
     if _trace is not None:
         _trace["stages_ms"]["lexical"] = round((time.perf_counter() - lexical_started) * 1000, 3)
     log_fts_miss(q, bool(fts), staging=root)
 
-    member_ids = set(str(x) for x in (node.get("mem_ids") or []) if x) if node else set()
-    fts_only: list[BlockRecord] = []
+    member_ids = [str(x) for x in (node.get("mem_ids") or []) if x] if node else []
+    semantic: list[BlockRecord] = []
     seen: set[str] = set()
+    for mid in member_ids:
+        rec = store.get(mid)
+        if rec is None or rec.block_id in seen or _is_rejected(rec):
+            continue
+        semantic.append(rec)
+        seen.add(rec.block_id)
     for row in fts:
         rec = store.get(str(row["id"]))
-        if rec is None or rec.block_id in seen:
+        if rec is None or rec.block_id in seen or _is_rejected(rec):
             continue
-        if _is_rejected(rec):
-            continue
-        if member_ids and rec.block_id in member_ids:
-            continue
-        fts_only.append(rec)
+        semantic.append(rec)
         seen.add(rec.block_id)
-    semantic: list[BlockRecord] = []
-    if node and member_ids:
-        recs = [store.get(mid) for mid in node["mem_ids"]]
-        recs = [r for r in recs if r is not None and not _is_rejected(r)]
-        recs.sort(key=lambda r: r.day or "", reverse=True)
-        semantic = fts_only + recs
-        if not bounds:
-            lines = [
-                f"## Memory / recall  channel=entity_key  key={key}",
-                "Open a mem- id below for session_search session_id and around_message_id.",
-            ]
-            for rec in semantic[:cap]:
-                lines.append(
-                    f"- {rec.block_id}  {rec.day} {_week(rec)}  {rec.item_type}  {one_line(rec.body, 80)}"
-                )
-            return "\n".join(lines)
-    elif fts:
-        for row in fts:
-            rec = store.get(str(row["id"]))
-            if rec is None or _is_rejected(rec):
-                continue
-            if rec.block_id in {r.block_id for r in semantic}:
-                continue
-            semantic.append(rec)
-        if not bounds:
-            lines = [
-                f"## Memory / recall  channel=fts5  q={q}",
-                "Open a mem- id below for session_search session_id and around_message_id.",
-            ]
-            for row in fts:
-                rec = store.get(str(row["id"]))
-                if rec is not None and _is_rejected(rec):
-                    continue
-                snippet = one_line(rec.body, 100) if rec else ""
-                lines.append(
-                    f"- rank={row['rank']}  bm25={row['bm25']:.2f}  {row['id']}  {row['day']} {iso_week(str(row['day']))}"
-                )
-                if rec:
-                    lines.append(f"  entity: {rec.entity}")
-                    lines.append(f"  one-line: {snippet}")
-            return "\n".join(lines)
+    if semantic and not bounds:
+        return _format_full_hits(
+            q, _sort_day_then_strength(semantic), channel="key_word_match"
+        )
 
     if not semantic and embed_enabled(root):
         embed_started = time.perf_counter()
@@ -951,16 +975,9 @@ def recall_memory(
                 _trace["stages_ms"]["embedding"] = _trace["stages_ms"].get("embedding", 0) + round((time.perf_counter() - embed_started) * 1000, 3)
                 embed_started = time.perf_counter()
             if loc and loc[0] == "id":
-                return recall_memory(
-                    loc[1],
-                    k=k,
-                    staging=root,
-                    scope=scope,
-                    valid_from=valid_from,
-                    index=store,
-                    mode=mode,
-                    _skip_scale_embed=True, _trace=_trace,
-                )
+                located = resolve_id(loc[1], staging=root, index=store)
+                if located:
+                    return _format_full_hits(q, [located], channel="embed")
             if loc and loc[0] == "day":
                 return recall_memory(
                     q,
@@ -986,12 +1003,6 @@ def recall_memory(
         if reranked:
             ids = _MEM_ID_RE.findall(str(reranked))
             if not bounds:
-                cosine_by_id = {
-                    mid: float(score)
-                    for score, mid in re.findall(
-                        r"cosine=(-?\d+(?:\.\d+)?)\s+(\S+)", str(reranked)
-                    )
-                }
                 candidates: list[BlockRecord] = []
                 seen_ids: set[str] = set()
                 for mid in ids:
@@ -1025,17 +1036,9 @@ def recall_memory(
                     )
                 keep = ranked[:EMBED_KEEP]
                 if keep:
-                    lines = [f"## Memory / recall  channel=embed  q={q}"]
-                    for rank, rec in enumerate(keep, start=1):
-                        snippet = one_line(rec.body, 100)
-                        cosine = cosine_by_id.get(rec.block_id, 0.0)
-                        lines.append(
-                            f"- rank={rank}  cosine={cosine:.2f}  {rec.block_id}  "
-                            f"{rec.day} {iso_week(rec.day)}"
-                        )
-                        lines.append(f"  entity: {rec.entity}")
-                        lines.append(f"  one-line: {snippet}")
-                    return "\n".join(lines)
+                    return _format_full_hits(
+                        q, _sort_day_then_strength(keep), channel="embed"
+                    )
             seen_sem = {r.block_id for r in semantic}
             for mid in ids:
                 rec = store.get(mid)
@@ -1052,28 +1055,8 @@ def recall_memory(
                 lo=applied_lo,
                 hi=applied_hi,
                 widen_days=widen_days,
-                cap=cap,
             )
 
-    if budget.get("L1"):
-        l1_started = time.perf_counter()
-        l1 = search_l1(
-            q,
-            valid_from=valid_from,
-            k=min(5, int(budget["L1"])),
-            time_from=applied_lo.isoformat() if applied_lo is not None else None,
-            time_to=applied_hi.isoformat() if applied_hi is not None else None,
-        )
-        if _trace is not None:
-            _trace["stages_ms"]["l1"] = round((time.perf_counter() - l1_started) * 1000, 3)
-        if l1:
-            lines = [f"## Memory / recall  channel=l1  q={q}"]
-            for hit in l1:
-                if str(hit.get("role")) == "tool":
-                    continue
-                snippet = one_line(str(hit.get("content") or ""), 160)
-                lines.append(f"- role={hit.get('role')}  {snippet}")
-            return "\n".join(lines)
     return f"## Memory / recall  channel=miss  q={q}\n"
 
 
@@ -2599,15 +2582,17 @@ RECALL_TRIGGER = (
     "yield a distinctive query, ask the user to confirm what to look up before "
     "calling recall_memory. "
     "Keyword lookup of daily memory cards is recall_memory. Open a known card path "
-    "with read_file when the original source needs inspection. A one-line hit is not "
-    "a miss: call recall_memory again with that mem- id. The opened card prints "
-    "session_search session_id and around_message_id. For exact past chat wording "
-    "call session_search with those arguments instead of a fresh query."
+    "with read_file when the original source needs inspection. Daily keyword lookup "
+    "returns matching cards with full bodies and each card's session_search pins. "
+    "For exact past chat wording call session_search with those arguments instead "
+    "of a fresh query."
 )
 
 _TIME_ARG_HINT = (
-    "use the requested range or printed month range. For one weekday set both "
-    "bounds to its ISO date (Monday is the printed start), not the week span."
+    "fill both ISO bounds only when the user mentioned a time; omit both when "
+    "the user did not. Use the requested range or printed month range. For one "
+    "weekday set both bounds to its ISO date (Monday is the printed start), "
+    "not the week span."
 )
 
 TOOL_SCHEMAS = [
@@ -2619,7 +2604,7 @@ TOOL_SCHEMAS = [
             "days and chats. "
             + RECALL_TRIGGER
             + " For time_from and time_to, " + _TIME_ARG_HINT
-            + " Located cards are filled through this same call; related cards expand up to depth 2."
+            + " Located cards are filled through this same call with full bodies and session_search pins."
         ),
         "parameters": {
             "type": "object",
@@ -2631,7 +2616,8 @@ TOOL_SCHEMAS = [
                         "phrase (any language), not a general word alone. If the "
                         "latest user message is only general words, summarise a "
                         "distinctive query from that message or ask the user to "
-                        "confirm. A printed mem- id opens that card directly."
+                        "confirm. A printed mem- id, or several mem- ids, opens "
+                        "those cards directly."
                     ),
                 },
                 "k": {"type": "integer", "default": 8},
@@ -2656,12 +2642,41 @@ TOOL_SCHEMAS = [
 ]
 
 
-def _first_seed_id(recall_text: str) -> str | None:
-    """Skip expand on a miss so ghost ids do not PPR an empty graph."""
-    if "channel=miss" in (recall_text or ""):
-        return None
-    found = _MEM_ID_RE.findall(recall_text or "")
-    return found[0] if found else None
+def _join_script_chunks(chunks: Sequence[str]) -> str:
+    """Print each script-split hit once so a bilingual query cannot triple a full body.
+
+    Later chunks still run, because a CJK name can miss on the glued English
+    string. A miss chunk stays only when every chunk missed.
+    """
+    seen: set[str] = set()
+    kept: list[str] = []
+    any_hit = False
+    for chunk in chunks:
+        ids = _result_row_ids(chunk)
+        if ids:
+            any_hit = True
+            parts = re.split(r"(?=^## Memory / block )", chunk, flags=re.M)
+            header = parts[0]
+            blocks: list[str] = []
+            for block in parts[1:]:
+                match = re.search(r"(?m)^id: (\S+)", block)
+                mid = match.group(1) if match else ""
+                if mid and mid in seen:
+                    continue
+                if mid:
+                    seen.add(mid)
+                blocks.append(block)
+            if not blocks:
+                continue
+            chunk = header + "".join(blocks)
+        kept.append(chunk)
+    if any_hit:
+        kept = [
+            chunk
+            for chunk in kept
+            if _result_row_ids(chunk) or "channel=id" in chunk.partition("\n")[0]
+        ]
+    return "\n\n".join(kept)
 
 
 def _script_queries(query: str) -> list[str]:
@@ -2692,6 +2707,18 @@ def _ordered_ids(text: str) -> list[str]:
     return ids
 
 
+def _result_row_ids(text: str) -> list[str]:
+    """Take printed card ids only, so a related: line or body cite cannot stamp a neighbor as a hit."""
+    seen: set[str] = set()
+    ids: list[str] = []
+    for mid in re.findall(r"(?m)^id: (\S+)", text or ""):
+        if not _MEM_ID_RE.fullmatch(mid) or mid in seen:
+            continue
+        seen.add(mid)
+        ids.append(mid)
+    return ids
+
+
 def _recall_then_expand(
     query: str,
     *,
@@ -2702,18 +2729,12 @@ def _recall_then_expand(
     time_to: str | None = None,
     trace: dict[str, Any] | None = None,
 ) -> str:
-    """Share an index across hops so explicit evidence lookup avoids repeated full scans.
+    """Return full-body recall immediately and queue stamps so expand cannot hold the chat turn.
 
-    Entity channel pins the newest member first (June plugin), so expanding only that seed
-    misses the August semicolon hops still listed further down. A channel=id chunk expands
-    only the opened card: its related: ids already have bodies on that expand.
-
-    Order is recall -> expand -> stamp -> edges, all on one BlockIndex and one
-    adjacency. Each fresh BlockIndex parsed every daily card (~1.8s live), and a
-    stamp before expand made edges.jsonl stale so every expand rebuilt it. Stamps
-    only touch recall fields in frontmatter, never body or related, so the walk
-    sees the same graph either way. The closing load_edges rewrites edges.jsonl
-    from the shared index so the next call starts fresh.
+    Full-hit stamps use result-row ids only. A related: line or a mem-id inside a
+    body is not a printed match. Ghost queries of one or several unresolved ids
+    skip the silent walk. The FIFO worker then stamps hits, expands the first 8
+    seeds, credits direct neighbors, and rewrites edges.jsonl on the shared index.
     """
     root = staging_root(staging)
     trace = trace if trace is not None else {}
@@ -2739,108 +2760,134 @@ def _recall_then_expand(
         match = re.search(r"channel=(\w+)", chunk.partition("\n")[0])
         channel = match[1] if match else "unknown"
         trace.setdefault("channels", []).append(channel)
-        if channel == "id":
-            opened = re.search(r"(?m)^id: (\S+)", chunk)
-            picked = [opened.group(1)] if opened else []
-        else:
-            picked = _ordered_ids(chunk)
-        # Only result rows count as evidence, never IDs echoed in a query or body.
-        scores = {m[4]: (int(m[1]), m[2], float(m[3])) for m in re.finditer(
-            r"(?m)^- rank=(\d+) +(bm25|cosine)=(-?\d+(?:\.\d+)?) +(\S+)", chunk)}
-        direct = set(scores) | set(re.findall(r"(?m)^- (\S+)", chunk))
+        picked = _result_row_ids(chunk)
         for seed in picked:
             if seed in seen_seeds:
                 continue
             seen_seeds.add(seed)
             expand_seeds.append(seed)
-            if channel == "id" or seed in direct:
-                position, metric, score = scores.get(seed, (None, None, None))
-                selected.append({
-                    "id": seed, "channel": channel, "via": channel,
-                    "scores": {metric: score} if metric else None, "rank": score,
-                    "position": position, "threshold": None,
-                    "reason": "direct_id" if channel == "id" else channel,
-                })
+            selected.append({
+                "id": seed, "channel": channel, "via": channel,
+                "scores": None, "rank": None,
+                "position": None, "threshold": None,
+                "reason": "direct_id" if channel == "id" else channel,
+            })
     stages["search"] = round((time.perf_counter() - started) * 1000, 3)
-    found = "\n\n".join(chunks)
+    found = _join_script_chunks(chunks)
     q0 = str(query or "").strip()
     asked = _MEM_ID_RE.findall(q0)
-    # Explicit id that did not resolve (ghost): keep the dump, do not PPR unrelated FTS hits.
-    if asked and q0 == asked[0] and "channel=id" not in found:
+    # Explicit ids that did not resolve (one ghost or several): keep the dump, do not PPR.
+    if asked and not _MEM_ID_RE.sub("", q0).strip() and "channel=id" not in found:
         return found
     if all("channel=miss" in c for c in chunks):
         return found
     ids = expand_seeds
     if not ids:
         return found
-    started = time.perf_counter()
-    adj = adjacency(load_edges(root, index=store), min_weight=min_weight)
-    walked = []
-    walked_seeds: list[str] = []
-    for seed in ids[:8]:
-        blob = expand_memory(
-            seed,
-            depth=MAX_DEPTH,
-            min_weight=min_weight,
-            staging=staging,
-            index=store,
-            adj=adj,
-        )
-        if "  miss" in blob.split("\n", 1)[0]:
-            continue
-        walked.append(blob)
-        walked_seeds.append(seed)
-    stages["expansion"] = round((time.perf_counter() - started) * 1000, 3)
-    trace["expanded_ids"] = list(dict.fromkeys(
-        mid for blob in walked for mid in re.findall(r"(?m)^- π=\S+\s+(\S+)", blob)
-        if mid not in seen_seeds and _MEM_ID_RE.fullmatch(mid)))
-    started = time.perf_counter()
-    for seed in ids:
-        stamp_recall_on_card(seed, staging=root, credit=1.0, index=store)
-    if walked:
-        credited = set(ids)
-        for seed, blob in zip(walked_seeds, walked):
-            weights: dict[str, float] = {}
-            for mid in _ordered_ids(blob):
-                if mid in credited:
-                    continue
-                rel = (adj.get(seed) or {}).get(mid) or (adj.get(mid) or {}).get(seed)
-                if not rel:
-                    continue
-                weights[mid] = float(rel[0])
-            for mid, added in neighbor_credits(weights).items():
-                stamp_recall_on_card(mid, staging=root, credit=added, index=store)
-                credited.add(mid)
-    try:
-        load_edges(root, index=store)
-    except Exception:
-        pass
-    stages["stamping"] = round((time.perf_counter() - started) * 1000, 3)
-    if not walked:
-        return found
-    return found.rstrip() + "\n\n" + "\n\n".join(walked)
+    hit_ids = list(ids)
+    store_ref = store
+    root_ref = root
+    staging_ref = staging
+    weight = min_weight
+
+    def _stamp_hits() -> None:
+        for seed in hit_ids:
+            stamp_recall_on_card(seed, staging=root_ref, credit=1.0, index=store_ref)
+
+    def _stamp_neighbors() -> None:
+        adj = adjacency(load_edges(root_ref, index=store_ref), min_weight=weight)
+        walked: list[str] = []
+        walked_seeds: list[str] = []
+        for seed in hit_ids[:8]:
+            blob = expand_memory(
+                seed,
+                depth=MAX_DEPTH,
+                min_weight=weight,
+                staging=staging_ref,
+                index=store_ref,
+                adj=adj,
+            )
+            if "  miss" in blob.split("\n", 1)[0]:
+                continue
+            walked.append(blob)
+            walked_seeds.append(seed)
+        if walked:
+            credited = set(hit_ids)
+            for seed, blob in zip(walked_seeds, walked):
+                weights: dict[str, float] = {}
+                for mid in _ordered_ids(blob):
+                    if mid in credited:
+                        continue
+                    rel = (adj.get(seed) or {}).get(mid) or (adj.get(mid) or {}).get(seed)
+                    if not rel:
+                        continue
+                    weights[mid] = float(rel[0])
+                for mid, added in neighbor_credits(weights).items():
+                    stamp_recall_on_card(mid, staging=root_ref, credit=added, index=store_ref)
+                    credited.add(mid)
+        try:
+            load_edges(root_ref, index=store_ref)
+        except Exception:
+            pass
+
+    enqueue_stamp_job(_stamp_hits)
+    enqueue_stamp_job(_stamp_neighbors)
+    return found
 
 
 def _remember_source_span(session_id: str, text: str) -> None:
-    """Keep this chat's printed pins so a later session_search does not restart from nowhere.
+    """Keep every printed pin so a later session_search can reopen any returned card.
 
     A miss, a card with no range, or a recall with no chat id must not write a span,
-    and must not clear a span another chat already stored.
+    and must not clear a span another chat already stored. Keyword full-body hits
+    must arm session_search without a second id open.
     """
     chat = str(session_id or "").strip()
-    if not chat or "channel=id" not in text:
+    if not chat:
         return
-    match = _PRINTED_SPAN_RE.search(text)
-    if not match:
+    spans: list[dict[str, Any]] = []
+    for match in _PRINTED_SPAN_RE.finditer(text or ""):
+        start = int(match.group(2))
+        end = int(match.group(3))
+        spans.append(
+            {
+                "source_session_id": match.group(1),
+                "start": start,
+                "end": end,
+                "next": start,
+            }
+        )
+    if not spans:
         return
-    start = int(match.group(2))
-    end = int(match.group(3))
-    _SESSION_SPANS[chat] = {
-        "source_session_id": match.group(1),
-        "start": start,
-        "end": end,
-        "next": start,
-    }
+    _SESSION_SPANS[chat] = spans
+
+
+def _choose_stored_span(
+    spans: Sequence[Mapping[str, Any]], given: Mapping[str, Any]
+) -> dict[str, Any] | None:
+    """Pick the printed range that matches the agent's session_search pins.
+
+    One stored span cannot serve every returned card, so around_message_id wins,
+    then a matching source session_id, then the first printed span.
+    """
+    if not spans:
+        return None
+    around = given.get("around_message_id")
+    if around not in (None, ""):
+        try:
+            pin = int(around)
+        except (TypeError, ValueError):
+            pin = None
+        if pin is not None:
+            for span in spans:
+                if int(span["start"]) <= pin <= int(span["end"]):
+                    return dict(span)
+    source = str(given.get("session_id") or "").strip()
+    if source:
+        for span in spans:
+            if str(span["source_session_id"]) == source:
+                return dict(span)
+    return dict(spans[0])
 
 
 def take_search_hook_registration() -> bool:
@@ -2874,13 +2921,20 @@ def pre_tool_call(
 
     if in_worker_llm():
         return None
-    span = _SESSION_SPANS.get(str(session_id or ""))
-    if not span:
+    spans = _SESSION_SPANS.get(str(session_id or ""))
+    if not spans:
         return None
     given = dict(args or {})
+    span = _choose_stored_span(spans, given)
+    if not span:
+        return None
     patch: dict[str, Any] = {}
     source = span["source_session_id"]
-    if given.get("session_id") != source:
+    stored_sources = {str(row["source_session_id"]) for row in spans}
+    given_source = str(given.get("session_id") or "").strip()
+    if given_source and given_source in stored_sources:
+        pass
+    elif given.get("session_id") != source:
         patch["session_id"] = source
     if given.get("around_message_id") in (None, ""):
         pin = int(span["next"])
@@ -2938,10 +2992,13 @@ def post_tool_call(
     if tool_name != "session_search":
         return None
     chat_id = str(session_id or "")
-    span = _SESSION_SPANS.get(chat_id)
-    if not span:
+    spans = _SESSION_SPANS.get(chat_id)
+    if not spans:
         return None
     given = dict(args or {})
+    span = _choose_stored_span(spans, given)
+    if not span:
+        return None
     try:
         from worker_llm import record_worker_usage
 
@@ -2975,6 +3032,14 @@ def post_tool_call(
     if highest < current:
         return None
     span["next"] = end if highest >= end else highest
+    for stored in spans:
+        if (
+            str(stored["source_session_id"]) == str(span["source_session_id"])
+            and int(stored["start"]) == int(span["start"])
+            and int(stored["end"]) == int(span["end"])
+        ):
+            stored["next"] = span["next"]
+            break
     return None
 
 

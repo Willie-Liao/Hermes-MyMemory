@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 from recall.conftest import SEED, _block
+from recall.ids import BlockIndex
 from recall.lexical import search_lexical
+from recall.normalize import build_entity_index
 
 
 CUTLERY = "mem-2026-12-11-event-339e13ba5db0"
@@ -119,6 +121,125 @@ def test_equal_hit_count_prefers_newer_day(tmp_path):
     hits = search_lexical("picnic", staging=tmp_path)
     ids = [h["id"] for h in hits]
     assert ids[:2] == [NEWER_TIE, OLDER_TIE]
+
+
+PARTICIPANT_ONLY = "mem-2026-12-18-event-ffffffffffff"
+INVOLVES_ONLY = "mem-2026-12-19-fact-111111111111"
+
+
+def test_participants_parse_without_joining_band_b(tmp_path):
+    """Event names that live only in participants must still load on the card.
+
+    Without this field, grep still finds those 56 live event cards and recall cannot.
+    Band B stays entity/aliases/involves so a participant does not become a prefetch key.
+    """
+    daily = tmp_path / "daily"
+    daily.mkdir()
+    (tmp_path / "weekly").mkdir()
+    (tmp_path / "monthly").mkdir()
+    (daily / "2026-12-18.md").write_text(
+        _block(
+            mem_id=PARTICIPANT_ONLY,
+            type_="event",
+            entity="Classroom incident",
+            body="Beginning: logged a seating dispute; Course: noted; Outcome: closed.",
+            extra=(
+                "participants:\n"
+                "  - entity: User\n"
+                "    role: requester\n"
+                "  - entity: NiaParticipantOnly\n"
+                "    role: student\n"
+            ),
+        ),
+        encoding="utf-8",
+    )
+    rec = BlockIndex(tmp_path).get(PARTICIPANT_ONLY)
+    assert rec is not None
+    assert "NiaParticipantOnly" in rec.participants
+    index = build_entity_index(tmp_path)
+    assert "NiaParticipantOnly" not in index
+    assert "niaparticipantonly" not in {str(k).casefold() for k in index}
+
+
+def test_involves_only_name_hits_lexical(tmp_path):
+    """A fact whose extra name lives only in involves must still match the haystack.
+
+    Without involves on the scan, grep finds the card and recall cannot.
+    """
+    daily = tmp_path / "daily"
+    daily.mkdir()
+    (tmp_path / "weekly").mkdir()
+    (tmp_path / "monthly").mkdir()
+    (daily / "2026-12-19.md").write_text(
+        _block(
+            mem_id=INVOLVES_ONLY,
+            type_="fact",
+            entity="Seating chart",
+            body="Factual: the chart was updated after lunch.",
+            extra=(
+                "involves:\n"
+                "  - entity: NiaInvolvesOnly\n"
+                "    role: student\n"
+            ),
+        ),
+        encoding="utf-8",
+    )
+    hits = search_lexical("NiaInvolvesOnly", staging=tmp_path)
+    assert INVOLVES_ONLY in [h["id"] for h in hits]
+
+
+def test_participants_only_name_hits_lexical(tmp_path):
+    """An event whose extra name lives only in participants must still match the haystack.
+
+    Without participants on the scan, 56 live event cards stay grep-only.
+    """
+    daily = tmp_path / "daily"
+    daily.mkdir()
+    (tmp_path / "weekly").mkdir()
+    (tmp_path / "monthly").mkdir()
+    (daily / "2026-12-18.md").write_text(
+        _block(
+            mem_id=PARTICIPANT_ONLY,
+            type_="event",
+            entity="Classroom incident",
+            body="Beginning: logged a seating dispute; Course: noted; Outcome: closed.",
+            extra=(
+                "participants:\n"
+                "  - entity: User\n"
+                "    role: requester\n"
+                "  - entity: NiaParticipantOnly\n"
+                "    role: student\n"
+            ),
+        ),
+        encoding="utf-8",
+    )
+    hits = search_lexical("NiaParticipantOnly", staging=tmp_path)
+    assert PARTICIPANT_ONLY in [h["id"] for h in hits]
+
+
+def test_rejected_participants_stay_out_of_scan(tmp_path):
+    """Rejected event cards must stay out of the scan even when the query hits participants."""
+    daily = tmp_path / "daily"
+    daily.mkdir()
+    (tmp_path / "weekly").mkdir()
+    (tmp_path / "monthly").mkdir()
+    rejected_id = "mem-2026-12-20-event-222222222222"
+    (daily / "2026-12-20.md").write_text(
+        _block(
+            mem_id=rejected_id,
+            type_="event",
+            entity="Classroom incident",
+            body="Beginning: logged a seating dispute; Course: noted; Outcome: closed.",
+            extra=(
+                "participants:\n"
+                "  - entity: NiaRejectedParticipant\n"
+                "    role: student\n"
+            ),
+        ).replace("status: candidate\n", "status: rejected\n", 1),
+        encoding="utf-8",
+    )
+    hits = search_lexical("NiaRejectedParticipant", staging=tmp_path)
+    assert rejected_id not in [h["id"] for h in hits]
 
 
 def test_scan_respects_k_cap(tmp_path):

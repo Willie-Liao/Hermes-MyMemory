@@ -11,7 +11,7 @@ Mac export (not CI)::
     python -c "from recall.embed import export_gte_int8; export_gte_int8()"
 
 from the MyMemory plugin directory. Fail-open: missing file / ORT / encode error
-returns [] so recall_memory falls through to L1.
+returns [] so recall_memory falls through to channel=miss.
 """
 
 from __future__ import annotations
@@ -42,7 +42,7 @@ ENCODE_BATCH = 8
 COSINE_FLOOR = 0.30
 COSINE_GAP = 0.02
 EMBED_SHORTLIST = 20
-EMBED_KEEP = 5
+EMBED_KEEP = 10
 MAX_LENGTH = 512
 
 _SESSION: Any = None

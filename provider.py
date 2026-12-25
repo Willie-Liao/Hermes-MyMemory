@@ -11,8 +11,8 @@ import asyncio
 import functools
 import json
 import os
+import re
 import sys
-import threading
 import time
 import uuid
 from collections import deque
@@ -72,7 +72,6 @@ class MyMemoryProvider(MemoryProvider):
         self._prefetch_seen: set[str] = set()
         self._guidance_pending: dict[str, set[str]] = {}
         self._guidance_stamped: dict[str, set[str]] = {}
-        self._stamp_thread: threading.Thread | None = None
         self._user_turns: dict[str, deque[tuple[float, str]]] = {}
 
     @property
@@ -304,9 +303,10 @@ class MyMemoryProvider(MemoryProvider):
     ) -> None:
         """Queue digest extract after a primary chat turn — must not block the API loop.
 
-        Guidance stamps run on a daemon thread so a month-file write cannot hold
-        the turn. Passes the user text so a just-recalled dated card can be
-        rejected after the turn without waiting for the 12-message Phase-1 batch.
+        Guidance stamps enqueue on the same FIFO writer as chat recall so two
+        jobs cannot rewrite the same daily file. Passes the user text so a
+        just-recalled dated card can be rejected after the turn without waiting
+        for the 12-message Phase-1 batch.
         """
         del assistant_content, messages
         if self._agent_context in _SKIP_WRITE_CONTEXTS:
@@ -327,8 +327,9 @@ class MyMemoryProvider(MemoryProvider):
                     except Exception:
                         continue
 
-            self._stamp_thread = threading.Thread(target=_stamp, daemon=True)
-            self._stamp_thread.start()
+            from recall.strength import enqueue_stamp_job
+
+            enqueue_stamp_job(_stamp)
         digest.on_agent_end(
             {
                 "session_id": sid,
@@ -481,18 +482,17 @@ class MyMemoryProvider(MemoryProvider):
     def handle_tool_call(self, tool_name: str, args: Dict[str, Any], **kwargs) -> str:
         """Dispatch chat tools to slash handlers or the recall ladder.
 
-        After recall, persist at most 8 ordered mem-ids on digest state so a
-        later user correction can bind to the co-retrieved set without mutating
-        card bodies in the recall path.
+        After recall, persist at most 8 printed result-row mem-ids on digest
+        state so a later user correction can bind to the co-retrieved set
+        without filling the cap from related: lines or body cites.
         """
         if tool_name == "recall_memory":
-            from recall.tools import handle_tool, _MEM_ID_RE
+            from recall.tools import handle_tool
 
             sid = str(kwargs.get("session_id") or self._session_id or "")
             text = handle_tool(tool_name, args, session_id=sid, turn_id=kwargs.get("turn_id"))
             ordered: list[str] = []
-            for match in _MEM_ID_RE.findall(text or ""):
-                mem_id = match if isinstance(match, str) else match[0]
+            for mem_id in re.findall(r"(?m)^id: (\S+)", text or ""):
                 if not str(mem_id).startswith("mem-"):
                     continue
                 if mem_id in ordered:

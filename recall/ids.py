@@ -33,6 +33,8 @@ class BlockRecord:
     occurred_start / occurred_end exist so recall can compare a user-mentioned
     window to the conversation clocks without a second index. Missing clocks
     fall back to the daily filename as a civil day so legacy cards stay searchable.
+    participants holds event names that grep still finds on 56 live cards; they
+    stay off Band B so a participant does not become a prefetch key.
     """
 
     block_id: str
@@ -44,6 +46,7 @@ class BlockRecord:
     entity: str
     related: list[str] = field(default_factory=list)
     involves: list[str] = field(default_factory=list)
+    participants: list[str] = field(default_factory=list)
     occurred_start: datetime | None = None
     occurred_end: datetime | None = None
 
@@ -59,7 +62,7 @@ def staging_root(explicit: Path | str | None = None) -> Path:
 
 
 def hermes_home(explicit: Path | str | None = None) -> Path:
-    """Plugin pack home so L1 can open state.db without a writable migrate."""
+    """Plugin pack home so recall helpers resolve HERMES_HOME without a writable migrate."""
     if explicit is not None:
         return Path(explicit)
     env = (os.environ.get("HERMES_HOME") or "").strip()
@@ -215,9 +218,13 @@ def intervals_overlap(
     return start <= hi and lo <= end
 
 
-def _parse_involves(parsed: dict[str, Any]) -> list[str]:
-    """Involves surfaces join the entity index; participants stay off Band B."""
-    raw = parsed.get("involves")
+def _parse_involves(parsed: dict[str, Any], *, key: str = "involves") -> list[str]:
+    """Read involves or participants with the same string/dict shape.
+
+    Involves surfaces join the entity index. Participants stay off Band B so
+    event names that grep still finds cannot become prefetch keys.
+    """
+    raw = parsed.get(key)
     names: list[str] = []
     if isinstance(raw, list):
         for item in raw:
@@ -297,6 +304,10 @@ def _ids_in_file(path: Path) -> dict[str, tuple[dict[str, Any], str]]:
 def _record_from_file(
     path: Path, mem_id: str, parsed: dict[str, Any], body: str
 ) -> BlockRecord:
+    """Build one card record so matching can see participant names without a second parse.
+
+    Without participants on the record, 56 live event cards hide names that grep still finds.
+    """
     try:
         file_day = date.fromisoformat(path.stem).isoformat()
     except ValueError:
@@ -313,6 +324,7 @@ def _record_from_file(
         entity=str(parsed.get("entity") or "").strip(),
         related=_parse_related(parsed),
         involves=_parse_involves(parsed),
+        participants=_parse_involves(parsed, key="participants"),
         occurred_start=start,
         occurred_end=end,
     )
