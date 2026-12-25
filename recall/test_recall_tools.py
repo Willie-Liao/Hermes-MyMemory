@@ -246,6 +246,49 @@ def test_pre_tool_call_copies_printed_ids(tmp_path):
         assert recall_tools.pre_tool_call("session_search", {"query": "wording"}, "chat-a") is None
 
 
+def test_post_tool_call_records_session_search_after_recall_source(tmp_path, monkeypatch):
+    """Log the agent's source-followup choice only when it actually searches."""
+    from recall import tools as recall_tools
+    import worker_llm
+
+    recall_tools._SESSION_SPANS.clear()
+    mem_id = _write_span_card(tmp_path)
+    handle_tool(
+        "recall_memory", {"query": mem_id}, session_id="chat-a", staging=tmp_path
+    )
+    records = []
+    monkeypatch.setattr(worker_llm, "record_worker_usage", records.append)
+
+    recall_tools.post_tool_call(
+        "session_search",
+        {
+            "query": "wording",
+            "session_id": "20261128_085040_50405fc0",
+            "around_message_id": 120635,
+            "window": 20,
+        },
+        {"messages": [{"id": 120635}]},
+        "chat-a",
+    )
+
+    assert len(records) == 1
+    assert records[0]["plugin"] == "memory-recall"
+    assert records[0]["purpose"] == "source_followup"
+    assert records[0]["retrieval"] == {
+        "decision": "session_search_called",
+        "session_id": "chat-a",
+        "source_session_id": "20261128_085040_50405fc0",
+        "source_start": 120635,
+        "source_end": 120734,
+        "session_search_session_id": "20261128_085040_50405fc0",
+        "query": "wording",
+        "around_message_id": 120635,
+        "window": 20,
+    }
+    recall_tools.post_tool_call("session_search", {}, {"messages": []}, "chat-b")
+    assert len(records) == 1
+
+
 def test_post_tool_call_slides_until_end_pin(tmp_path):
     """Repeated session_search results append ids and stop on the card's end pin.
 

@@ -2928,16 +2928,42 @@ def post_tool_call(
     session_id: str = "",
     **_: Any,
 ) -> None:
-    """Slide the stored pin forward from ids already returned, and stop at the card end.
+    """Record an observed source follow-up and slide its pin without inferring silence.
 
-    Skipping session_search does not call this, so the pin stays put. A later
-    window whose max is lower must not walk the pin backward.
+    A follow-up event proves the agent called session_search after a recall supplied
+    source pins; absence of the event does not prove the agent chose not to search.
     """
     if tool_name != "session_search":
         return None
-    span = _SESSION_SPANS.get(str(session_id or ""))
+    chat_id = str(session_id or "")
+    span = _SESSION_SPANS.get(chat_id)
     if not span:
         return None
+    given = dict(args or {})
+    try:
+        from worker_llm import record_worker_usage
+
+        record_worker_usage({
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "plugin": "memory-recall",
+            "purpose": "source_followup",
+            "retrieval": {
+                "decision": "session_search_called",
+                "session_id": chat_id,
+                "source_session_id": str(span["source_session_id"]),
+                "source_start": int(span["start"]),
+                "source_end": int(span["end"]),
+                "session_search_session_id": given.get("session_id"),
+                "query": str(given.get("query") or ""),
+                "around_message_id": given.get("around_message_id"),
+                "window": given.get("window"),
+            },
+            "api_calls": 0,
+            "cost_usd": 0.0,
+            "total_tokens": 0,
+        })
+    except Exception:
+        pass  # Telemetry must never break session_search or its pin tracking.
     ids = _message_ids_from_search(result)
     if not ids:
         return None
