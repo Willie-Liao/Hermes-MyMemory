@@ -329,7 +329,9 @@ class MyMemoryProvider(MemoryProvider):
 
             from recall.strength import enqueue_stamp_job
 
-            enqueue_stamp_job(_stamp)
+            enqueue_stamp_job(
+                _stamp, kind="guidance_stamp", card_ids=fresh, session_id=sid
+            )
         digest.on_agent_end(
             {
                 "session_id": sid,

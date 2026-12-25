@@ -2794,10 +2794,11 @@ def _recall_then_expand(
         for seed in hit_ids:
             stamp_recall_on_card(seed, staging=root_ref, credit=1.0, index=store_ref)
 
-    def _stamp_neighbors() -> None:
+    def _stamp_neighbors() -> list[str]:
         adj = adjacency(load_edges(root_ref, index=store_ref), min_weight=weight)
         walked: list[str] = []
         walked_seeds: list[str] = []
+        finish_ids = list(hit_ids)
         for seed in hit_ids[:8]:
             blob = expand_memory(
                 seed,
@@ -2825,13 +2826,23 @@ def _recall_then_expand(
                 for mid, added in neighbor_credits(weights).items():
                     stamp_recall_on_card(mid, staging=root_ref, credit=added, index=store_ref)
                     credited.add(mid)
+                    finish_ids.append(mid)
         try:
             load_edges(root_ref, index=store_ref)
         except Exception:
             pass
+        return finish_ids
 
-    enqueue_stamp_job(_stamp_hits)
-    enqueue_stamp_job(_stamp_neighbors)
+    trace_id = str(trace.get("trace_id") or "") or None
+    enqueue_stamp_job(
+        _stamp_hits, kind="full_hit_stamp", card_ids=hit_ids, trace_id=trace_id
+    )
+    enqueue_stamp_job(
+        _stamp_neighbors,
+        kind="neighbor_stamp",
+        card_ids=hit_ids[:8],
+        trace_id=trace_id,
+    )
     return found
 
 

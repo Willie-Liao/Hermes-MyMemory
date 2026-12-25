@@ -12,6 +12,8 @@ import os
 import queue
 import re
 import threading
+import time
+import uuid
 from collections.abc import Callable
 from datetime import date, datetime
 from pathlib import Path
@@ -639,20 +641,107 @@ def should_archive_body(parsed: Mapping[str, Any], *, now: date | None = None) -
     return (today - seen).days > ARCHIVE_AGE_DAYS
 
 
-_STAMP_QUEUE: queue.Queue[Callable[[], None]] = queue.Queue()
+class _StampJob:
+    """Carry stamp-queue metadata with the callable so finish/fail can name the job.
+
+    A bare callable cannot record kind or card ids after the chat tool has already
+    returned. The worker needs those fields on the same object it dequeues.
+    """
+
+    def __init__(
+        self,
+        run: Callable[[], Any],
+        *,
+        kind: str,
+        card_ids: Sequence[str] | None = None,
+        trace_id: str | None = None,
+        session_id: str | None = None,
+        job_id: str | None = None,
+    ) -> None:
+        self.run = run
+        self.kind = str(kind or "stamp")
+        self.card_ids = [str(mid) for mid in (card_ids or []) if str(mid).strip()]
+        self.trace_id = str(trace_id).strip() if trace_id else ""
+        self.session_id = str(session_id).strip() if session_id else ""
+        self.job_id = str(job_id or uuid.uuid4().hex)
+
+
+_STAMP_QUEUE: queue.Queue[_StampJob] = queue.Queue()
 _STAMP_WORKER: threading.Thread | None = None
 _STAMP_WORKER_LOCK = threading.Lock()
 
 
-def enqueue_stamp_job(job: Callable[[], None]) -> None:
+def _record_stamp_queue_event(
+    job: _StampJob,
+    event: str,
+    *,
+    card_ids: Sequence[str] | None = None,
+    error_type: str | None = None,
+) -> None:
+    """Append one stamp-queue ledger row without changing FIFO stamp order.
+
+    handle_tool writes the recall row before these jobs run, so enqueue/start/
+    finish/fail must be separate fail-open rows joined by job_id. A disk error
+    here must not skip the stamp or kill the daemon worker.
+    """
+    try:
+        from worker_llm import record_worker_usage
+
+        retrieval: dict[str, Any] = {
+            "event": event,
+            "job_id": job.job_id,
+            "kind": job.kind,
+            "card_ids": [str(mid) for mid in (card_ids if card_ids is not None else job.card_ids)],
+        }
+        if job.trace_id:
+            retrieval["trace_id"] = job.trace_id
+        if job.session_id:
+            retrieval["session_id"] = job.session_id
+        if error_type:
+            retrieval["error_type"] = error_type
+        record_worker_usage(
+            {
+                "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "plugin": "memory-stamp",
+                "purpose": "stamp_queue",
+                "retrieval": retrieval,
+                "api_calls": 0,
+                "cost_usd": 0.0,
+                "total_tokens": 0,
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "model": "",
+            }
+        )
+    except Exception:
+        pass
+
+
+def enqueue_stamp_job(
+    job: Callable[[], Any] | _StampJob,
+    *,
+    kind: str = "stamp",
+    card_ids: Sequence[str] | None = None,
+    trace_id: str | None = None,
+    session_id: str | None = None,
+) -> None:
     """Serialize daily-card stamp writes so two writers cannot rewrite the same file.
 
     Chat recall used to stamp on the request thread, and guidance used a private
     daemon. A later recall stamp and a neighbor stamp could then read-modify-write
-    the same daily frontmatter.
+    the same daily frontmatter. The enqueue ledger row is written before put so a
+    crash after return still shows the job was accepted.
     """
+    wrapped = job if isinstance(job, _StampJob) else _StampJob(
+        job,
+        kind=kind,
+        card_ids=card_ids,
+        trace_id=trace_id,
+        session_id=session_id,
+    )
+    _record_stamp_queue_event(wrapped, "enqueue")
     _ensure_stamp_worker()
-    _STAMP_QUEUE.put(job)
+    _STAMP_QUEUE.put(wrapped)
 
 
 def drain_stamp_queue() -> None:
@@ -673,12 +762,23 @@ def _ensure_stamp_worker() -> None:
 
 
 def _stamp_worker() -> None:
-    """Run queued stamp jobs in enqueue order and swallow a single job failure."""
+    """Run queued stamp jobs in enqueue order and log fail without stopping the daemon.
+
+    Swallowing the exception still keeps later jobs moving. The fail row records
+    only the exception type so a card body cannot leak onto the usage ledger.
+    """
     while True:
         job = _STAMP_QUEUE.get()
         try:
-            job()
-        except Exception:
-            pass
+            _record_stamp_queue_event(job, "start")
+            result = job.run()
+            finish_ids = (
+                [str(mid) for mid in result]
+                if isinstance(result, (list, tuple))
+                else list(job.card_ids)
+            )
+            _record_stamp_queue_event(job, "finish", card_ids=finish_ids)
+        except Exception as exc:
+            _record_stamp_queue_event(job, "fail", error_type=type(exc).__name__)
         finally:
             _STAMP_QUEUE.task_done()

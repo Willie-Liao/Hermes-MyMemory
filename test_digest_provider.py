@@ -436,19 +436,53 @@ def _write_canteen_days(home: Path) -> Path:
 
 
 def _immediate_digest_threads(monkeypatch) -> list:
-    """Run digest background work inline so tests can observe the patch."""
+    """Run digest background work inline so tests can observe the patch.
+
+    Patching digest.threading.Thread replaces the stdlib Thread class. A FIFO
+    stamp worker started during recall would then run on the test thread and
+    block forever on an empty queue, so only digest-named threads stay inline.
+    """
     started: list = []
+    real_thread = threading.Thread
+
+    def _inline_digest(name: str | None) -> bool:
+        """Keep digest extract and retrieval Phase-2 observable without a wait."""
+        label = str(name or "")
+        return label.startswith("memory-digest") or label == "memory-retrieval-phase2"
 
     class ImmediateThread:
+        """Inline digest threads while leaving the stamp worker on a real daemon."""
+
         def __init__(self, target=None, args=(), kwargs=None, name=None, daemon=None):
             self._target = target
             self._args = args
             self._kwargs = kwargs or {}
+            self._real = None
+            if not _inline_digest(name):
+                self._real = real_thread(
+                    target=target,
+                    args=args,
+                    kwargs=self._kwargs,
+                    name=name,
+                    daemon=daemon,
+                )
             started.append(self)
 
         def start(self):
+            if self._real is not None:
+                self._real.start()
+                return
             if self._target is not None:
                 self._target(*self._args, **self._kwargs)
+
+        def is_alive(self):
+            if self._real is not None:
+                return self._real.is_alive()
+            return False
+
+        def join(self, timeout=None):
+            if self._real is not None:
+                self._real.join(timeout)
 
     monkeypatch.setattr(digest.threading, "Thread", ImmediateThread)
     return started

@@ -394,7 +394,11 @@ def _emit_langfuse_usage(record: dict[str, Any]) -> None:
     """Copy a worker oneshot into Langfuse; the agent hook never sees this HTTP call.
 
     Without this, monthly-reduce token counts stay on the local ledger and never become a trace.
+    Stamp-queue rows are file traces, not model generations, so they must not
+    become Langfuse observations.
     """
+    if str(record.get("plugin") or "") == "memory-stamp" or str(record.get("purpose") or "") == "stamp_queue":
+        return
     try:
         from langfuse import Langfuse
     except Exception:

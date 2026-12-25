@@ -660,11 +660,12 @@ def test_handle_tool_id_expands_opened_card_once(staging, tmp_path, monkeypatch)
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     text = handle_tool("recall_memory", {"query": SEED}, staging=staging)
     rows = (tmp_path / "metrics" / "llm-usage.jsonl").read_text().splitlines()
-    assert len(rows) == 1
-    trace = json.loads(rows[0])["retrieval"]
+    recall_rows = [json.loads(line) for line in rows if json.loads(line).get("purpose") == "recall_memory"]
+    assert len(recall_rows) == 1
+    trace = recall_rows[0]["retrieval"]
     assert [s["id"] for s in trace["selected"]] == [SEED]
     assert trace["selected"][0]["channel"] == "id"
-    assert "Obstacle" not in rows[0]
+    assert "Obstacle" not in json.dumps(recall_rows[0])
     assert min(trace["stages_ms"].values()) >= 0
     assert "## Memory / expand" not in text
     assert "depth=2" not in text
@@ -672,8 +673,12 @@ def test_handle_tool_id_expands_opened_card_once(staging, tmp_path, monkeypatch)
     assert "Obstacle: extra commas in digest output" not in text
     assert "Beginning: semicolon digest bug returned" in text
     topic = handle_tool("recall_memory", {"query": "semicolon"}, staging=staging)
-    topic_rows = (tmp_path / "metrics" / "llm-usage.jsonl").read_text().splitlines()
-    topic_trace = json.loads(topic_rows[-1])["retrieval"]
+    topic_rows = [
+        json.loads(line)
+        for line in (tmp_path / "metrics" / "llm-usage.jsonl").read_text().splitlines()
+        if json.loads(line).get("purpose") == "recall_memory"
+    ]
+    topic_trace = topic_rows[-1]["retrieval"]
     assert topic_trace["stages_ms"]["lookup"] >= 0
     assert topic_trace["stages_ms"]["lexical"] >= 0
     assert "duration_ms" not in topic
@@ -838,7 +843,8 @@ def test_handle_tool_returns_before_stamp_writes(tmp_path, monkeypatch):
     write_fake_staging(tmp_path)
     held: list = []
 
-    def _hold(job):
+    def _hold(job, *args, **kwargs):
+        del args, kwargs
         held.append(job)
 
     monkeypatch.setattr("recall.strength.enqueue_stamp_job", _hold)
@@ -3134,15 +3140,193 @@ def test_recall_credits_every_hit_and_partial_neighbors(tmp_path, monkeypatch):
     assert "recall_n" not in store.get(two_hop).parsed
 
 
-def test_stamp_queue_runs_jobs_in_enqueue_order():
+def _stamp_queue_rows(home: Path) -> list[dict]:
+    """Read stamp-queue ledger rows so a test can join enqueue to finish by job_id."""
+    path = home / "metrics" / "llm-usage.jsonl"
+    if not path.is_file():
+        return []
+    rows = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        if row.get("purpose") == "stamp_queue":
+            rows.append(row)
+    return rows
+
+
+def test_stamp_queue_runs_jobs_in_enqueue_order(tmp_path, monkeypatch):
     """Two overlapping stamp jobs must write in FIFO order, not race the same daily file."""
     from recall.strength import drain_stamp_queue, enqueue_stamp_job
 
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     order: list[str] = []
     enqueue_stamp_job(lambda: order.append("first"))
     enqueue_stamp_job(lambda: order.append("second"))
     drain_stamp_queue()
     assert order == ["first", "second"]
+
+
+def test_stamp_queue_ledger_records_enqueue_start_finish(tmp_path, monkeypatch):
+    """Each queued stamp job must leave enqueue, start, and finish rows on the usage ledger."""
+    from recall.strength import drain_stamp_queue, enqueue_stamp_job
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    enqueue_stamp_job(lambda: None, kind="full_hit_stamp", card_ids=["mem-a"], trace_id="trace-1")
+    enqueue_stamp_job(lambda: None, kind="neighbor_stamp", card_ids=["mem-a"], trace_id="trace-1")
+    drain_stamp_queue()
+    rows = _stamp_queue_rows(tmp_path)
+    events_by_job: dict[str, list[str]] = {}
+    for row in rows:
+        retrieval = row["retrieval"]
+        events_by_job.setdefault(retrieval["job_id"], []).append(retrieval["event"])
+        assert row["plugin"] == "memory-stamp"
+        assert row["api_calls"] == 0
+        assert retrieval["trace_id"] == "trace-1"
+    assert len(events_by_job) == 2
+    for events in events_by_job.values():
+        assert events == ["enqueue", "start", "finish"]
+    kinds = [row["retrieval"]["kind"] for row in rows if row["retrieval"]["event"] == "finish"]
+    assert kinds == ["full_hit_stamp", "neighbor_stamp"]
+
+
+def test_stamp_queue_ledger_records_fail_then_next_job(tmp_path, monkeypatch):
+    """A failed stamp job must log fail with exception type only, then the next job still runs."""
+    from recall.strength import drain_stamp_queue, enqueue_stamp_job
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    ran: list[str] = []
+
+    def _boom() -> None:
+        raise RuntimeError("secret card body must not land on the ledger")
+
+    enqueue_stamp_job(_boom, kind="full_hit_stamp", card_ids=["mem-fail"])
+    enqueue_stamp_job(lambda: ran.append("next"), kind="neighbor_stamp", card_ids=["mem-next"])
+    drain_stamp_queue()
+    assert ran == ["next"]
+    rows = _stamp_queue_rows(tmp_path)
+    fail_rows = [row for row in rows if row["retrieval"]["event"] == "fail"]
+    assert len(fail_rows) == 1
+    fail = fail_rows[0]["retrieval"]
+    assert fail["kind"] == "full_hit_stamp"
+    assert fail["error_type"] == "RuntimeError"
+    blob = json.dumps(fail_rows[0])
+    assert "secret card body" not in blob
+    finish_kinds = [row["retrieval"]["kind"] for row in rows if row["retrieval"]["event"] == "finish"]
+    assert finish_kinds == ["neighbor_stamp"]
+
+
+def test_handle_tool_ledger_traces_stamp_jobs(staging, tmp_path, monkeypatch):
+    """A drained id-open recall must leave stamp-queue rows joined to that recall trace_id."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("RECALL_PERSIST_IN_TEST", "1")
+    handle_tool("recall_memory", {"query": SEED}, staging=staging)
+    _drain_stamps()
+    ledger = [
+        json.loads(line)
+        for line in (tmp_path / "metrics" / "llm-usage.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    recall_rows = [row for row in ledger if row.get("purpose") == "recall_memory"]
+    assert len(recall_rows) == 1
+    trace_id = recall_rows[0]["retrieval"]["trace_id"]
+    stamp_rows = [row for row in ledger if row.get("purpose") == "stamp_queue"]
+    assert stamp_rows
+    assert all(row["retrieval"]["trace_id"] == trace_id for row in stamp_rows)
+    finish = {
+        row["retrieval"]["kind"]: row["retrieval"]["card_ids"]
+        for row in stamp_rows
+        if row["retrieval"]["event"] == "finish"
+    }
+    assert SEED in finish["full_hit_stamp"]
+    assert "neighbor_stamp" in finish
+    assert SEED in finish["neighbor_stamp"]
+
+
+def test_neighbor_stamp_finish_ids_include_direct_neighbor_not_two_hop(tmp_path, monkeypatch):
+    """Neighbor finish ids must name the credited direct neighbor and omit a two-hop card."""
+    from recall.tools import _recall_then_expand
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("RECALL_PERSIST_IN_TEST", "1")
+    hits = [
+        "mem-2026-08-06-fact-000000000021",
+        "mem-2026-08-06-fact-000000000022",
+        "mem-2026-08-06-fact-000000000023",
+    ]
+    neighbor = "mem-2026-08-06-fact-000000000031"
+    two_hop = "mem-2026-08-06-fact-000000000032"
+    for mid in (*hits, neighbor, two_hop):
+        extra = ""
+        if mid == neighbor:
+            extra = "recall_n: 1\nlast_recall_at: '2020-01-01'\nfirst_seen: '2020-01-01'\n"
+        daily = tmp_path / "daily"
+        daily.mkdir(parents=True, exist_ok=True)
+        (daily / f"{mid[-6:]}.md").write_text(
+            _block(mem_id=mid, type_="fact", entity="N", body="n", extra=extra),
+            encoding="utf-8",
+        )
+    found = (
+        "## Memory / recall  channel=key_word_match  q=anything\n"
+        + "\n".join(
+            f"## Memory / block  channel=key_word_match  file=daily/{mid[-6:]}.md\n"
+            f"id: {mid}\n"
+            f"related: [{neighbor}, {two_hop}]\n"
+            "---\n"
+            f"body cites {neighbor} and {two_hop}\n"
+            for mid in hits
+        )
+    )
+    blob = (
+        "## Memory / expand  seed=x  depth=2\n"
+        f"- π=0.20  {neighbor}  2026-08-06\n"
+        f"- π=0.10  {two_hop}  2026-08-06\n"
+        f"- π=0.10  {hits[0]}  2026-08-06\n"
+    )
+    monkeypatch.setattr("recall.tools.recall_memory", lambda *_a, **_k: found)
+    monkeypatch.setattr("recall.tools.expand_memory", lambda *_a, **_k: blob)
+    monkeypatch.setattr("recall.tools.load_edges", lambda *_a, **_k: [])
+
+    def _adj(_edges, min_weight=0.5):
+        del min_weight
+        return {
+            hits[0]: {
+                neighbor: (1.0, "related", "x"),
+                hits[1]: (1.0, "related", "x"),
+            }
+        }
+
+    monkeypatch.setattr("recall.tools.adjacency", _adj)
+    _recall_then_expand("anything", staging=tmp_path, trace={"trace_id": "trace-neigh"})
+    _drain_stamps()
+    finish = [
+        row["retrieval"]
+        for row in _stamp_queue_rows(tmp_path)
+        if row["retrieval"]["event"] == "finish" and row["retrieval"]["kind"] == "neighbor_stamp"
+    ]
+    assert len(finish) == 1
+    ids = finish[0]["card_ids"]
+    assert neighbor in ids
+    assert two_hop not in ids
+    for mid in hits:
+        assert mid in ids
+
+
+def test_miss_and_ghost_recall_write_no_stamp_queue_rows(tmp_path, monkeypatch):
+    """A miss or unresolved id must not enqueue stamp jobs or ledger rows."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr("recall.tools.embed_enabled", lambda *_a, **_k: False)
+    write_fake_staging(tmp_path)
+    miss = handle_tool("recall_memory", {"query": "qzxnmprefersdeckstructure"}, staging=tmp_path)
+    ghost = handle_tool(
+        "recall_memory",
+        {"query": "mem-2026-01-01-fact-ffffffffffff"},
+        staging=tmp_path,
+    )
+    _drain_stamps()
+    assert "channel=miss" in miss or "miss" in miss
+    assert "channel=miss" in ghost or "miss" in ghost
+    assert _stamp_queue_rows(tmp_path) == []
 
 
 def test_ack_guidance_returns_miss_without_encoding(tmp_path, monkeypatch):
@@ -3897,7 +4081,8 @@ def test_overlapping_recalls_increment_recall_n_twice(tmp_path, monkeypatch):
 
     held: list = []
 
-    def _hold(job):
+    def _hold(job, *args, **kwargs):
+        del args, kwargs
         held.append(job)
 
     monkeypatch.setattr(recall_tools, "enqueue_stamp_job", _hold)

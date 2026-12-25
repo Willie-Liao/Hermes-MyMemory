@@ -91,6 +91,18 @@ def test_prefetch_stamps_each_guidance_id_once_per_session(tmp_path, monkeypatch
     drain_stamp_queue()
     text = daily.joinpath("2026-08-09.md").read_text(encoding="utf-8")
     assert "recall_n: 1" in text
+    stamp_rows = [
+        json.loads(line)
+        for line in ledger.read_text().splitlines()
+        if line.strip() and json.loads(line).get("purpose") == "stamp_queue"
+    ]
+    guidance_finish = [
+        row for row in stamp_rows
+        if row["retrieval"]["event"] == "finish" and row["retrieval"]["kind"] == "guidance_stamp"
+    ]
+    assert guidance_finish
+    assert mem_id in guidance_finish[0]["retrieval"]["card_ids"]
+    assert guidance_finish[0]["retrieval"]["session_id"] == "sess-1"
     host.sync_turn("send the file", "done", session_id="sess-1")
     drain_stamp_queue()
     text = daily.joinpath("2026-08-09.md").read_text(encoding="utf-8")
