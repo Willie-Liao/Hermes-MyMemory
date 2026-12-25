@@ -10,6 +10,7 @@ import hashlib
 import json
 import math
 import os
+import shlex
 import statistics
 import threading
 import time
@@ -2597,11 +2598,11 @@ RECALL_TRIGGER = (
     "summarise a distinctive query from it. If the latest message still does not "
     "yield a distinctive query, ask the user to confirm what to look up before "
     "calling recall_memory. "
-    "Use file search on memory files only if retrieval is insufficient or the original "
-    "source needs inspection. A one-line hit is not a miss: call recall_memory again "
-    "with that mem- id. The opened card prints session_search session_id and "
-    "around_message_id. For exact past chat wording call session_search with those "
-    "arguments instead of a fresh query."
+    "Keyword lookup of daily memory cards is recall_memory. Open a known card path "
+    "with read_file when the original source needs inspection. A one-line hit is not "
+    "a miss: call recall_memory again with that mem- id. The opened card prints "
+    "session_search session_id and around_message_id. For exact past chat wording "
+    "call session_search with those arguments instead of a fresh query."
 )
 
 _TIME_ARG_HINT = (
@@ -2843,10 +2844,11 @@ def _remember_source_span(session_id: str, text: str) -> None:
 
 
 def take_search_hook_registration() -> bool:
-    """Allow the pin hooks to attach once.
+    """Allow the pin hooks and daily-search middleware to attach once.
 
     The command loader and the memory loader both call register(); a second pair
-    would merge the same session id onto one session_search twice.
+    would merge the same session id onto one session_search twice, and a second
+    tool_execution wrap would run recall twice for one daily grep.
     """
     global _SEARCH_HOOKS_REGISTERED
     if _SEARCH_HOOKS_REGISTERED:
@@ -3021,3 +3023,223 @@ def handle_tool(
             })
         except Exception:
             pass  # Telemetry must never mask a tool result or its original error.
+
+
+_DAILY_CARD_PATH_RE = re.compile(
+    r"memories[/\\]+staging[/\\]+daily(?:[/\\]|$|\*|\.md\b)",
+    re.IGNORECASE,
+)
+_GREP_BINARIES = frozenset({"grep", "egrep", "fgrep", "rg", "ag"})
+_GREP_VALUE_FLAGS = frozenset({
+    "-e", "--regexp", "-f", "--file",
+    "-A", "--after-context", "-B", "--before-context", "-C", "--context",
+    "-m", "--max-count", "-d", "--directories", "-D", "--devices",
+    "--include", "--exclude", "--exclude-dir", "--exclude-from",
+    "-g", "--glob", "--iglob", "-t", "--type", "-T", "--type-not",
+    "--max-depth", "--maxdepth", "-j", "--threads",
+    "--pre", "--pre-glob", "--encoding", "--colors",
+})
+_DAILY_SEARCH_TEACH = (
+    "Daily-card keyword search is served by recall_memory. "
+    "Call recall_memory(query=...) with the distinctive phrase you were looking for."
+)
+
+
+def _points_at_daily_cards(text: str) -> bool:
+    """True when a path or glob names the dated daily card folder.
+
+    Matching a looser 'daily' substring would intercept ordinary project greps.
+    """
+    return bool(_DAILY_CARD_PATH_RE.search(str(text or "")))
+
+
+def _terminal_command_text(args: Mapping[str, Any] | None) -> str:
+    """Read the shell string Hermes puts on a terminal call."""
+    given = dict(args or {})
+    raw = given.get("command")
+    if raw is None:
+        raw = given.get("cmd")
+    return str(raw or "")
+
+
+def _shell_tokens(command: str) -> list[str]:
+    """Split a terminal command so quoted Chinese phrases stay one grep pattern."""
+    try:
+        return shlex.split(command)
+    except ValueError:
+        return command.split()
+
+
+def _grep_invocation_tokens(command: str) -> list[str] | None:
+    """Return tokens of the first grep/rg/ag invocation, or None if there is none."""
+    tokens = _shell_tokens(command)
+    for index, token in enumerate(tokens):
+        name = Path(token).name
+        if name in _GREP_BINARIES:
+            return tokens[index:]
+    return None
+
+
+def _grep_pattern_from_tokens(tokens: Sequence[str]) -> str | None:
+    """Take the grep/rg pattern and ignore flags and daily-card paths.
+
+    A recursive grep whose only positional is the daily folder has no query, so
+    the middleware must teach recall_memory instead of running that search.
+    """
+    pattern: str | None = None
+    positionals: list[str] = []
+    index = 1
+    while index < len(tokens):
+        token = tokens[index]
+        if token == "--":
+            positionals.extend(tokens[index + 1 :])
+            break
+        if token in {"-e", "--regexp"} and index + 1 < len(tokens):
+            pattern = tokens[index + 1]
+            index += 2
+            continue
+        if token.startswith("--regexp="):
+            pattern = token.split("=", 1)[1]
+            index += 1
+            continue
+        if token in _GREP_VALUE_FLAGS and index + 1 < len(tokens):
+            index += 2
+            continue
+        if token.startswith("-") and token != "-":
+            index += 1
+            continue
+        positionals.append(token)
+        index += 1
+    if pattern is not None:
+        cleaned = str(pattern).strip()
+        return cleaned or None
+    for positional in positionals:
+        if _points_at_daily_cards(positional):
+            continue
+        if "/" in positional or positional.endswith(".md") or positional.startswith("*"):
+            continue
+        cleaned = positional.strip()
+        if cleaned:
+            return cleaned
+    return None
+
+
+def _is_daily_keyword_search(tool_name: str, args: Mapping[str, Any] | None) -> bool:
+    """True only for content keyword search of daily cards.
+
+    read_file, filename listing, and ordinary terminal commands stay on the
+    original tool so source inspection still works.
+    """
+    given = dict(args or {})
+    name = str(tool_name or "")
+    if name == "search_files":
+        target = str(given.get("target") or "content").strip().lower()
+        if target in {"files", "find"}:
+            return False
+        path = str(given.get("path") or "")
+        file_glob = str(given.get("file_glob") or "")
+        return _points_at_daily_cards(path) or _points_at_daily_cards(file_glob)
+    if name == "terminal":
+        command = _terminal_command_text(given)
+        if not _points_at_daily_cards(command):
+            return False
+        return _grep_invocation_tokens(command) is not None
+    return False
+
+
+def daily_keyword_search_query(
+    tool_name: str, args: Mapping[str, Any] | None = None
+) -> str | None:
+    """Return the daily-card keyword, or None when this call is not that search.
+
+    The WeChat agent still greps daily files for phrases such as 还餐具; recall
+    needs that phrase, not the folder path. A missing pattern is also None so
+    the middleware can refuse to fall through to grep.
+    """
+    if not _is_daily_keyword_search(tool_name, args):
+        return None
+    given = dict(args or {})
+    if str(tool_name or "") == "search_files":
+        query = str(given.get("pattern") or "").strip()
+        return query or None
+    tokens = _grep_invocation_tokens(_terminal_command_text(given))
+    if not tokens:
+        return None
+    return _grep_pattern_from_tokens(tokens)
+
+
+def _load_mymemory_provider_cls():
+    """Import the same provider class tests patch and Hermes dispatches.
+
+    recall.tools is loaded as a top-level package, so a relative provider import
+    would miss retrieval-id recording on handle_tool_call.
+    """
+    import importlib
+
+    plugin_root = Path(__file__).resolve().parent.parent
+    plugins_root = plugin_root.parent
+    if str(plugin_root) not in sys.path:
+        sys.path.insert(0, str(plugin_root))
+    if str(plugins_root) not in sys.path:
+        sys.path.insert(0, str(plugins_root))
+    package = plugin_root.name
+    for module_name in (f"{package}.provider", "MyMemory.provider"):
+        try:
+            module = importlib.import_module(module_name)
+        except ImportError:
+            continue
+        cls = getattr(module, "MyMemoryProvider", None)
+        if cls is not None:
+            return cls
+    raise ImportError("MyMemoryProvider is unavailable for daily-search recall")
+
+
+def _recall_daily_search(query: str, session_id: str) -> str:
+    """Run the chat recall path so retrieval ids and session-span pins still record."""
+    provider_cls = _load_mymemory_provider_cls()
+    return str(
+        provider_cls().handle_tool_call(
+            "recall_memory",
+            {"query": query},
+            session_id=session_id,
+        )
+        or ""
+    )
+
+
+def substitute_daily_search_with_recall(**kwargs: Any) -> Any:
+    """Serve a daily-card grep as recall_memory on the same tool result.
+
+    Hermes 1.1 cannot rename terminal or search_files into recall_memory.
+    Falling through to grep would keep returning raw daily lines after a miss
+    or a missing pattern, which is the lookup this intercept exists to stop.
+    """
+    next_call = kwargs.get("next_call")
+    tool_name = str(kwargs.get("tool_name") or "")
+    args = kwargs.get("args")
+    if not isinstance(args, Mapping):
+        args = {}
+    session_id = str(kwargs.get("session_id") or "")
+
+    def _run_original() -> Any:
+        if not callable(next_call):
+            raise RuntimeError("tool_execution middleware missing next_call")
+        return next_call()
+
+    from worker_llm import in_worker_llm
+
+    if in_worker_llm() or not _is_daily_keyword_search(tool_name, args):
+        return _run_original()
+    query = daily_keyword_search_query(tool_name, args)
+    if not query:
+        return _DAILY_SEARCH_TEACH
+    try:
+        cards = _recall_daily_search(query, session_id)
+    except Exception as exc:
+        return f"recall_memory failed for daily-card search: {exc}"
+    prefix = (
+        f"This daily-card search for {query} was served by recall_memory."
+    )
+    if cards:
+        return f"{prefix}\n{cards}"
+    return prefix

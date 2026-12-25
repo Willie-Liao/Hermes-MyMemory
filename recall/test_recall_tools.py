@@ -246,6 +246,193 @@ def test_pre_tool_call_copies_printed_ids(tmp_path):
         assert recall_tools.pre_tool_call("session_search", {"query": "wording"}, "chat-a") is None
 
 
+def _daily_search_next_call(calls):
+    def next_call(payload=None):
+        calls.append(payload)
+        return "GREP_RAN"
+
+    return next_call
+
+
+def _patch_recall_handle(monkeypatch, fake_handle):
+    """Patch the provider class the middleware will call, including package import.
+
+    recall tests put the plugin root on sys.path, so ``provider`` is not a
+    package and a string target would import the relative-import module.
+    """
+    import sys
+    from pathlib import Path
+
+    plugins = Path(__file__).resolve().parent.parent.parent
+    if str(plugins) not in sys.path:
+        sys.path.insert(0, str(plugins))
+    from MyMemory.provider import MyMemoryProvider
+
+    monkeypatch.setattr(MyMemoryProvider, "handle_tool_call", fake_handle)
+
+
+def test_daily_search_files_substitutes_recall_memory(monkeypatch):
+    """A content search of daily cards must return recall, not grep hits.
+
+    The model asked search_files; Hermes 1.1 cannot rename that call, so the
+    same tool result has to carry the recall cards.
+    """
+    from recall import tools as recall_tools
+
+    calls = []
+    recalled = []
+
+    def fake_handle(self, tool_name, args, **kwargs):
+        recalled.append((tool_name, dict(args), kwargs.get("session_id")))
+        return "## Memory / locate  channel=lexical\nmem-2026-12-16-event-aaaaaaaaaaaa"
+
+    _patch_recall_handle(monkeypatch, fake_handle)
+    result = recall_tools.substitute_daily_search_with_recall(
+        tool_name="search_files",
+        args={
+            "pattern": "还餐具",
+            "path": "/root/.hermes/memories/staging/daily",
+            "target": "content",
+        },
+        session_id="chat-a",
+        next_call=_daily_search_next_call(calls),
+    )
+    assert calls == []
+    assert recalled == [("recall_memory", {"query": "还餐具"}, "chat-a")]
+    assert "recall_memory" in result
+    assert "还餐具" in result
+    assert "channel=lexical" in result
+    assert "GREP_RAN" not in result
+
+
+def test_daily_terminal_grep_substitutes_recall_memory(monkeypatch):
+    """Terminal rg/grep of daily cards is the same keyword lookup as search_files."""
+    from recall import tools as recall_tools
+
+    calls = []
+    recalled = []
+
+    def fake_handle(self, tool_name, args, **kwargs):
+        recalled.append(args.get("query"))
+        return "## Memory / locate  channel=lexical\nok"
+
+    _patch_recall_handle(monkeypatch, fake_handle)
+    result = recall_tools.substitute_daily_search_with_recall(
+        tool_name="terminal",
+        args={
+            "command": 'rg "第二次无故缺席" /root/.hermes/memories/staging/daily'
+        },
+        session_id="chat-a",
+        next_call=_daily_search_next_call(calls),
+    )
+    assert calls == []
+    assert recalled == ["第二次无故缺席"]
+    assert "recall_memory" in result
+    assert "GREP_RAN" not in result
+
+
+def test_daily_keyword_search_query_reads_pattern_and_grep():
+    """The recall query is the search pattern, not the daily path."""
+    from recall.tools import daily_keyword_search_query
+
+    assert (
+        daily_keyword_search_query(
+            "search_files",
+            {
+                "pattern": "还餐具",
+                "path": "memories/staging/daily/2026-12-15.md",
+            },
+        )
+        == "还餐具"
+    )
+    assert (
+        daily_keyword_search_query(
+            "terminal",
+            {"command": "grep -n 剪彩 memories/staging/daily/*.md"},
+        )
+        == "剪彩"
+    )
+
+
+def test_non_daily_search_and_read_file_run_original_tool():
+    """Ordinary file work and opening a known daily path stay on the original tool."""
+    from recall import tools as recall_tools
+
+    calls = []
+    next_call = _daily_search_next_call(calls)
+    assert (
+        recall_tools.substitute_daily_search_with_recall(
+            tool_name="search_files",
+            args={"pattern": "TODO", "path": "/root/Me"},
+            next_call=next_call,
+        )
+        == "GREP_RAN"
+    )
+    assert (
+        recall_tools.substitute_daily_search_with_recall(
+            tool_name="terminal",
+            args={"command": "ls /root/.hermes/memories/staging/daily"},
+            next_call=next_call,
+        )
+        == "GREP_RAN"
+    )
+    assert (
+        recall_tools.substitute_daily_search_with_recall(
+            tool_name="read_file",
+            args={"path": "/root/.hermes/memories/staging/daily/2026-12-15.md"},
+            next_call=next_call,
+        )
+        == "GREP_RAN"
+    )
+    assert (
+        recall_tools.substitute_daily_search_with_recall(
+            tool_name="search_files",
+            args={
+                "pattern": "*.md",
+                "path": "memories/staging/daily",
+                "target": "files",
+            },
+            next_call=next_call,
+        )
+        == "GREP_RAN"
+    )
+    assert len(calls) == 4
+
+
+def test_worker_llm_daily_search_runs_original_tool():
+    """Digest and weekly workers still read daily files directly."""
+    from recall import tools as recall_tools
+    from worker_llm import worker_llm_scope
+
+    calls = []
+    with worker_llm_scope():
+        result = recall_tools.substitute_daily_search_with_recall(
+            tool_name="search_files",
+            args={
+                "pattern": "还餐具",
+                "path": "memories/staging/daily",
+            },
+            next_call=_daily_search_next_call(calls),
+        )
+    assert result == "GREP_RAN"
+    assert len(calls) == 1
+
+
+def test_daily_grep_without_pattern_teaches_recall_memory():
+    """A daily grep with no extractable pattern must not fall through to grep."""
+    from recall import tools as recall_tools
+
+    calls = []
+    result = recall_tools.substitute_daily_search_with_recall(
+        tool_name="terminal",
+        args={"command": "grep -r memories/staging/daily"},
+        next_call=_daily_search_next_call(calls),
+    )
+    assert calls == []
+    assert "recall_memory" in result
+    assert "GREP_RAN" not in result
+
+
 def test_post_tool_call_records_session_search_after_recall_source(tmp_path, monkeypatch):
     """Log the agent's source-followup choice only when it actually searches."""
     from recall import tools as recall_tools
@@ -791,7 +978,9 @@ def test_recall_tool_description_says_when_and_matches_headers():
     query_desc = schema["parameters"]["properties"]["query"]["description"]
     assert "distinctive" in query_desc
     assert "confirm" in query_desc
-    assert "Band " not in desc and "file search" in desc
+    assert "Band " not in desc
+    assert "recall_memory" in desc
+    assert "Use file search on memory files only if retrieval is insufficient" not in desc
     assert "Channel 4" not in desc
     assert "expand_memory" not in {row["name"] for row in TOOL_SCHEMAS}
     assert "expand_memory" not in RECALL_TRIGGER

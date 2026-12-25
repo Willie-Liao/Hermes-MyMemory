@@ -73,9 +73,12 @@ def test_init_py_registers_slash_without_hooks():
     assert 'ctx.register_hook("post_tool_call", post_tool_call)' in text
     assert text.count("ctx.register_hook(") == 2
     assert 'if hasattr(ctx, "register_hook"):' in text
+    assert 'if hasattr(ctx, "register_middleware"):' in text
+    assert 'ctx.register_middleware("tool_execution", substitute_daily_search_with_recall)' in text
     assert "hasattr" in text
     assert "register_memory_provider" in text
-    assert "from recall.tools import post_tool_call, pre_tool_call, take_search_hook_registration" in text
+    assert "substitute_daily_search_with_recall" in text
+    assert "take_search_hook_registration" in text
 
 
 @pytest.mark.skipif(
@@ -184,7 +187,8 @@ def test_system_prompt_band_c_weekday_ladder_not_whole_week():
     """Keep implementation details out of the decision about when to retrieve."""
     text = MyMemoryProvider().system_prompt_block()
     assert "Band " not in text and "daily YAML" not in text
-    assert text.index("recall_memory") < text.index("file search")
+    assert "Keyword lookup of daily memory cards is recall_memory" in text
+    assert "read_file" in text
     assert "expand_memory" not in text and "live roster" in text
 
 
