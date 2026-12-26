@@ -257,3 +257,16 @@ def test_scan_respects_k_cap(tmp_path):
         )
     hits = search_lexical("sharedcap", k=3, staging=tmp_path)
     assert len(hits) == 3
+
+
+def test_chat_flag_skips_any_token_stage(staging):
+    """Chat recall must not treat a one-token overlap as a keyword hit.
+
+    Guidance still uses the default any-token stage, so this query keeps hitting
+    the seed there. Chat passes any_token=False and must miss Stage 3.
+    """
+    q = "Did we already fix the semicolon digest bug, and what else broke in that stretch?"
+    guided = search_lexical(q, staging=staging)
+    assert SEED in [h["id"] for h in guided]
+    chat = search_lexical(q, staging=staging, any_token=False)
+    assert SEED not in [h["id"] for h in chat]

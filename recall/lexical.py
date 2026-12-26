@@ -45,6 +45,7 @@ def search_lexical(
     tokenizer: str | None = None,
     db_path: Path | None = None,
     records: list[BlockRecord] | None = None,
+    any_token: bool = True,
 ) -> list[dict[str, object]]:
     """Scan live cards so an alias, involves, or participant fragment can hit.
 
@@ -52,6 +53,8 @@ def search_lexical(
     guidance scoring that still divides by min(bm25). Callers that already hold
     a BlockIndex pass records so handle_tool does not parse every daily twice.
     Matching includes involves and participants so event cards are not grep-only.
+    Chat recall sets any_token=False so a one-token overlap cannot flood 140+
+    cards; guidance keeps the default Stage 3 path for decision/procedure hits.
     """
     del tokenizer, db_path
     q = str(query or "").strip()
@@ -80,8 +83,11 @@ def search_lexical(
     stages = [
         [row for row in scored if q_fold in row[3]],
         [] if id_query else [row for row in scored if kept_fold and all(token in row[3] for token in kept_fold)],
-        [] if id_query else [row for row in scored if kept_fold and row[0] > 0],
     ]
+    if any_token:
+        stages.append(
+            [] if id_query else [row for row in scored if kept_fold and row[0] > 0]
+        )
     chosen: list[tuple[int, str, BlockRecord, str]] = []
     for stage in stages:
         if stage:

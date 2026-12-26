@@ -27,7 +27,6 @@ from typing import Any, Mapping, Sequence
 from .edges import WEIGHT_OVERLAP, adjacency, load_edges
 from .embed import (
     COSINE_FLOOR,
-    EMBED_KEEP,
     EMBED_SHORTLIST,
     GuidanceRerankError,
     _cosine,
@@ -820,11 +819,18 @@ def _format_full_hits(
     *,
     channel: str,
     header_extra: str = "",
+    footer: str = "",
 ) -> str:
-    """Dump every hit as YAML plus pins so chat recall does not need a second id open."""
+    """Dump every hit as YAML plus pins so chat recall does not need a second id open.
+
+    The overflow footer sits after the cards so a capped embed page still keeps
+    each card's session_search pin line.
+    """
     lines = [f"## Memory / recall  channel={channel}  q={query}{header_extra}"]
     for rec in recs:
         lines.append(format_id_block(rec, channel=channel))
+    if footer:
+        lines.append(footer)
     return "\n".join(lines)
 
 
@@ -852,7 +858,7 @@ def _format_time_or(
 
 def recall_memory(
     query: str,
-    k: int = 8,
+    k: int = 20,
     *,
     staging: Path | None = None,
     scope: str = DEFAULT_SCOPE,
@@ -861,18 +867,19 @@ def recall_memory(
     time_from: str | None = None,
     time_to: str | None = None,
     mode: str = "normal",
+    channel: str | None = None,
     _skip_scale_embed: bool = False,
     _trace: dict[str, Any] | None = None,
     history: Sequence[tuple[float, str]] = (),
 ) -> str:
-    """Keep explicit evidence lookup broad while automatic guidance selects only applicable cards.
+    """Keep chat lookup on fact/event cards while guidance still selects D/P.
 
     mode=guidance ranks monthly D/P first and falls back to daily decision/procedure
     only, so a task-shaped prefetch cannot inject events. Scale embed is skipped on
-    re-entry so a locate hop cannot loop on the same unbounded query. Daily
-    embedding now returns a BGE-ranked top 10 from a 20-card cosine shortlist so a
-    paraphrase hit is not collapsed to one id card. Normal chat recall returns
-    every live key_word_match hit with the full body so grep and recall agree.
+    re-entry so a locate hop cannot loop on the same unbounded query. Chat keyword
+    stops after Stage 1/2 so a one-token overlap cannot dump 140 cards. Embed
+    fallback keeps a BGE-ranked page of k (default 20) and tells the agent when
+    more fact/event candidates remain. A mem- id still opens any type.
     """
     q = str(query or "").strip()
     root = staging_root(staging)
@@ -883,6 +890,9 @@ def recall_memory(
     # Finder k is the tool cap. Hybrid L2=4 is a prefetch budget; clamping here
     # hid the 08-12 cluster at ranks 53–55 of memorydigest.
     cap = max(12, int(k))
+    embed_k = max(1, int(k))
+    want_embed = str(channel or "").strip().casefold() == "embed"
+    chat_types = {"fact", "event"}
 
     id_hits: list[str] = []
     seen_ids: set[str] = set()
@@ -936,13 +946,29 @@ def recall_memory(
     node = idx.get(key) if key else None
     if _trace is not None:
         _trace["stages_ms"]["lookup"] = round((time.perf_counter() - lookup_started) * 1000, 3)
+    if bounds:
+        timed = [
+            rec
+            for rec in timed
+            if rec.item_type in chat_types and not _is_rejected(rec)
+        ]
     lexical_started = time.perf_counter()
     uncapped = max(len(store.records), 1)
-    fts = search_lexical(q, k=uncapped, staging=root, records=store.records)
-    if not fts and node:
-        surface = str(node.get("canonical") or key or "")
-        if surface and surface != q:
-            fts = search_lexical(surface, k=uncapped, staging=root, records=store.records)
+    fts: list[dict[str, object]] = []
+    if not want_embed:
+        fts = search_lexical(
+            q, k=uncapped, staging=root, records=store.records, any_token=False
+        )
+        if not fts and node:
+            surface = str(node.get("canonical") or key or "")
+            if surface and surface != q:
+                fts = search_lexical(
+                    surface,
+                    k=uncapped,
+                    staging=root,
+                    records=store.records,
+                    any_token=False,
+                )
     if _trace is not None:
         _trace["stages_ms"]["lexical"] = round((time.perf_counter() - lexical_started) * 1000, 3)
     log_fts_miss(q, bool(fts), staging=root)
@@ -950,24 +976,35 @@ def recall_memory(
     member_ids = [str(x) for x in (node.get("mem_ids") or []) if x] if node else []
     semantic: list[BlockRecord] = []
     seen: set[str] = set()
-    for mid in member_ids:
-        rec = store.get(mid)
-        if rec is None or rec.block_id in seen or _is_rejected(rec):
-            continue
-        semantic.append(rec)
-        seen.add(rec.block_id)
-    for row in fts:
-        rec = store.get(str(row["id"]))
-        if rec is None or rec.block_id in seen or _is_rejected(rec):
-            continue
-        semantic.append(rec)
-        seen.add(rec.block_id)
+    if not want_embed:
+        for mid in member_ids:
+            rec = store.get(mid)
+            if (
+                rec is None
+                or rec.block_id in seen
+                or _is_rejected(rec)
+                or rec.item_type not in chat_types
+            ):
+                continue
+            semantic.append(rec)
+            seen.add(rec.block_id)
+        for row in fts:
+            rec = store.get(str(row["id"]))
+            if (
+                rec is None
+                or rec.block_id in seen
+                or _is_rejected(rec)
+                or rec.item_type not in chat_types
+            ):
+                continue
+            semantic.append(rec)
+            seen.add(rec.block_id)
     if semantic and not bounds:
         return _format_full_hits(
             q, _sort_day_then_strength(semantic), channel="key_word_match"
         )
 
-    if not semantic and embed_enabled(root):
+    if not semantic:
         embed_started = time.perf_counter()
         if not bounds and not _skip_scale_embed:
             loc = _scale_embed_locate(q, root)
@@ -976,7 +1013,7 @@ def recall_memory(
                 embed_started = time.perf_counter()
             if loc and loc[0] == "id":
                 located = resolve_id(loc[1], staging=root, index=store)
-                if located:
+                if located and located.item_type in chat_types and not _is_rejected(located):
                     return _format_full_hits(q, [located], channel="embed")
             if loc and loc[0] == "day":
                 return recall_memory(
@@ -989,13 +1026,19 @@ def recall_memory(
                     time_from=loc[1],
                     time_to=loc[1],
                     mode=mode,
+                    channel=channel,
                     _skip_scale_embed=True, _trace=_trace,
                 )
-        live = [rec for rec in store.records if not _is_rejected(rec)]
+        live = [
+            rec
+            for rec in store.records
+            if rec.item_type in chat_types and not _is_rejected(rec)
+        ]
+        shortlist_n = max(EMBED_SHORTLIST, embed_k)
         reranked = rerank_embed(
             q,
             live,
-            k=EMBED_SHORTLIST if not bounds else cap,
+            k=shortlist_n if not bounds else max(cap, embed_k),
             shortlist=not bounds,
         )
         if _trace is not None:
@@ -1007,11 +1050,15 @@ def recall_memory(
                 seen_ids: set[str] = set()
                 for mid in ids:
                     rec = store.get(mid)
-                    if rec is None or rec.block_id in seen_ids:
+                    if (
+                        rec is None
+                        or rec.block_id in seen_ids
+                        or rec.item_type not in chat_types
+                    ):
                         continue
                     seen_ids.add(rec.block_id)
                     candidates.append(rec)
-                    if len(candidates) >= EMBED_SHORTLIST:
+                    if len(candidates) >= shortlist_n:
                         break
                 ranked = list(candidates)
                 rerank_started = time.perf_counter()
@@ -1034,15 +1081,27 @@ def recall_memory(
                     _trace["stages_ms"]["rerank"] = round(
                         (time.perf_counter() - rerank_started) * 1000, 3
                     )
-                keep = ranked[:EMBED_KEEP]
+                keep = ranked[:embed_k]
                 if keep:
+                    footer = ""
+                    remaining = max(0, len(live) - len(keep))
+                    if remaining and len(keep) >= embed_k:
+                        footer = (
+                            f"This answer is based on {embed_k} memories. "
+                            "If the user needs more, call recall_memory again "
+                            "with a larger k."
+                        )
                     return _format_full_hits(
-                        q, _sort_day_then_strength(keep), channel="embed"
+                        q, keep, channel="embed", footer=footer
                     )
             seen_sem = {r.block_id for r in semantic}
             for mid in ids:
                 rec = store.get(mid)
-                if rec is not None and rec.block_id not in seen_sem:
+                if (
+                    rec is not None
+                    and rec.block_id not in seen_sem
+                    and rec.item_type in chat_types
+                ):
                     semantic.append(rec)
                     seen_sem.add(rec.block_id)
 
@@ -2583,7 +2642,12 @@ RECALL_TRIGGER = (
     "calling recall_memory. "
     "Keyword lookup of daily memory cards is recall_memory. Open a known card path "
     "with read_file when the original source needs inspection. Daily keyword lookup "
-    "returns matching cards with full bodies and each card's session_search pins. "
+    "returns matching fact and event cards with full bodies and each card's "
+    "session_search pins. Decision and procedure cards stay on monthly guidance. "
+    "If keyword misses, embedding returns the top 20 fact and event cards. "
+    "Pass channel=embed to skip keyword and go straight to embedding. "
+    "When that embed page is capped, tell the user the answer is based on 20 "
+    "memories and call again with a larger k if they need more. "
     "For exact past chat wording call session_search with those arguments instead "
     "of a fresh query."
 )
@@ -2620,7 +2684,21 @@ TOOL_SCHEMAS = [
                         "those cards directly."
                     ),
                 },
-                "k": {"type": "integer", "default": 8},
+                "k": {
+                    "type": "integer",
+                    "default": 20,
+                    "description": (
+                        "Embed page size. Default 20. Raise this when the user "
+                        "asks for more memories after a capped embed answer."
+                    ),
+                },
+                "channel": {
+                    "type": "string",
+                    "description": (
+                        "Optional. Omit for the default keyword then embed ladder. "
+                        "Pass embed to skip keyword and search by embedding."
+                    ),
+                },
                 "time_from": {
                     "type": "string",
                     "description": (
@@ -2722,11 +2800,12 @@ def _result_row_ids(text: str) -> list[str]:
 def _recall_then_expand(
     query: str,
     *,
-    k: int = 8,
+    k: int = 20,
     staging: Path | None = None,
     min_weight: float = 0.5,
     time_from: str | None = None,
     time_to: str | None = None,
+    channel: str | None = None,
     trace: dict[str, Any] | None = None,
 ) -> str:
     """Return full-body recall immediately and queue stamps so expand cannot hold the chat turn.
@@ -2754,6 +2833,7 @@ def _recall_then_expand(
             staging=staging,
             time_from=time_from,
             time_to=time_to,
+            channel=channel,
             index=store, _trace=trace,
         )
         chunks.append(chunk)
@@ -3076,9 +3156,11 @@ def handle_tool(
              "selected": [], "expanded_ids": [], "stages_ms": {}}
     try:
         result = _recall_then_expand(
-            str(args.get("query") or ""), k=int(args.get("k") or 8), staging=staging,
+            str(args.get("query") or ""), k=int(args.get("k") or 20), staging=staging,
             time_from=str(args["time_from"]) if args.get("time_from") else None,
-            time_to=str(args["time_to"]) if args.get("time_to") else None, trace=trace,
+            time_to=str(args["time_to"]) if args.get("time_to") else None,
+            channel=str(args["channel"]) if args.get("channel") else None,
+            trace=trace,
         )
         hit = any(c != "miss" for c in trace.get("channels", []))
         trace.update(outcome="hit" if hit else "miss", reason="results" if hit else "no_match")

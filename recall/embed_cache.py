@@ -336,6 +336,10 @@ def scan_all_blocks() -> dict[str, dict[str, Any]]:
 _cache_lock = threading.Lock()
 _embed_clock_stop = threading.Event()
 _embed_clock_thread: threading.Thread | None = None
+_CACHE_MEMO: dict[str, dict[str, Any]] | None = None
+_CACHE_MEMO_KEY: tuple[str, float] | None = None
+_CACHE_IDS: list[str] = []
+_CACHE_MATRIX: Any = None
 
 
 def _numeric_vector(value: Any) -> list[float] | None:
@@ -409,17 +413,71 @@ def mean_direction(
     return direction
 
 
+def _invalidate_cache_memo() -> None:
+    """Drop the in-process cache so the next search cannot score a replaced file."""
+    global _CACHE_MEMO, _CACHE_MEMO_KEY, _CACHE_IDS, _CACHE_MATRIX
+    _CACHE_MEMO = None
+    _CACHE_MEMO_KEY = None
+    _CACHE_IDS = []
+    _CACHE_MATRIX = None
+
+
 def load_cache() -> dict[str, dict[str, Any]]:
-    """Load the embedding cache from disk."""
+    """Reuse the parsed embed-cache.json so a hot search does not decode JSON again.
+
+    The 11 callers still receive a dict of block rows. A path or mtime change,
+    including save_cache, forces a reload.
+    """
+    global _CACHE_MEMO, _CACHE_MEMO_KEY, _CACHE_IDS, _CACHE_MATRIX
     cache_path = _cache_root() / _CACHE_FILE
     if not cache_path.is_file():
+        _invalidate_cache_memo()
         return {}
     try:
+        stamp = cache_path.stat().st_mtime
+    except OSError:
+        stamp = 0.0
+    key = (str(cache_path), stamp)
+    with _cache_lock:
+        if _CACHE_MEMO is not None and _CACHE_MEMO_KEY == key:
+            return _CACHE_MEMO
+    try:
         data = json.loads(cache_path.read_text(encoding="utf-8"))
-        return data.get("blocks", {})
+        blocks = data.get("blocks", {})
+        if not isinstance(blocks, dict):
+            blocks = {}
     except Exception as exc:
         logger.warning("embed cache load failed: %s", exc)
         return {}
+    ids: list[str] = []
+    rows: list[list[float]] = []
+    width: int | None = None
+    for block_id, entry in blocks.items():
+        if not isinstance(entry, dict):
+            continue
+        vec = _numeric_vector(entry.get("embedding"))
+        if vec is None:
+            continue
+        if width is None:
+            width = len(vec)
+        if len(vec) != width:
+            continue
+        ids.append(str(block_id))
+        rows.append(vec)
+    matrix = None
+    if rows:
+        try:
+            import numpy as np
+
+            matrix = np.asarray(rows, dtype="float64")
+        except Exception:
+            matrix = None
+    with _cache_lock:
+        _CACHE_MEMO = blocks
+        _CACHE_MEMO_KEY = key
+        _CACHE_IDS = ids
+        _CACHE_MATRIX = matrix
+    return blocks
 
 
 def parse_embedding_slot(value: object) -> Literal["true", "false"]:
@@ -495,7 +553,7 @@ def monthly_entity_embedded(
 
 
 def save_cache(blocks: dict[str, dict[str, Any]], meta: dict[str, Any] | None = None) -> None:
-    """Save the embedding cache to disk."""
+    """Write embed-cache.json and drop the memo so the next load sees the new vectors."""
     cache_dir = _cache_root()
     cache_dir.mkdir(parents=True, exist_ok=True)
     
@@ -506,6 +564,7 @@ def save_cache(blocks: dict[str, dict[str, Any]], meta: dict[str, Any] | None = 
     if meta:
         meta_path = cache_dir / _CACHE_META
         meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    _invalidate_cache_memo()
 
 
 def incremental_update(
@@ -788,23 +847,49 @@ def search_cache(
     cache = load_cache()
     if not cache:
         return []
-    
+
     qv = query_vector
     n = len(qv)
     if n == 0:
         return []
-    
-    # Precompute query norm
+
+    results: list[tuple[str, float, dict[str, Any]]] = []
+    matrix = _CACHE_MATRIX
+    ids = list(_CACHE_IDS)
+    if matrix is not None and ids:
+        try:
+            import numpy as np
+
+            q = np.asarray([float(x) for x in qv], dtype="float64")
+            width = min(int(matrix.shape[1]), int(q.shape[0]))
+            if width <= 0:
+                return []
+            q = q[:width]
+            mat = matrix[:, :width]
+            qnorm = float(np.linalg.norm(q))
+            if qnorm == 0.0:
+                return []
+            vnorm = np.linalg.norm(mat, axis=1)
+            dots = mat @ q
+            for block_id, score, norm in zip(ids, dots, vnorm):
+                if float(norm) == 0.0:
+                    continue
+                cosine = float(score) / (qnorm * float(norm))
+                if cosine >= cosine_floor:
+                    entry = cache.get(block_id) or {}
+                    results.append((block_id, cosine, entry))
+            results.sort(key=lambda x: x[1], reverse=True)
+            return results[:k]
+        except Exception:
+            results = []
+
     qnorm = sum(float(qv[i]) ** 2 for i in range(n)) ** 0.5
     if qnorm == 0.0:
         return []
-    
-    results: list[tuple[str, float, dict[str, Any]]] = []
     for block_id, entry in cache.items():
         vec = entry.get("embedding", [])
         if len(vec) < n:
             continue
-        # Cosine similarity
         dot = sum(float(qv[i]) * float(vec[i]) for i in range(n))
         vnorm = sum(float(vec[i]) ** 2 for i in range(n)) ** 0.5
         if vnorm == 0.0:
@@ -812,6 +897,6 @@ def search_cache(
         score = dot / (qnorm * vnorm)
         if score >= cosine_floor:
             results.append((block_id, score, entry))
-    
+
     results.sort(key=lambda x: x[1], reverse=True)
     return results[:k]

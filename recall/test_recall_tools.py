@@ -96,15 +96,26 @@ def _clocked_time_staging(root: Path) -> Path:
     return root
 
 
-def test_recall_sentence_hits_seed_cluster(staging):
+def test_recall_sentence_hits_seed_cluster(staging, monkeypatch):
+    """A sentence that only shares one kept token must not dump Stage 3 keyword cards.
+
+    Chat recall skips any-token matching. The seed may still appear through embed,
+    but the channel must not be key_word_match and procedure hops stay out.
+    """
+    monkeypatch.setattr("recall.tools._scale_embed_locate", lambda *_a, **_k: None)
     fts = recall_memory(
         "Did we already fix the semicolon digest bug, and what else broke in that stretch?",
         staging=staging,
     )
-    assert SEED in fts
-    assert HOP1 in fts or "channel=fts5" in fts
+    assert "channel=key_word_match" not in fts
+    printed = _printed_card_ids(fts)
+    assert HOP1 not in printed
+    assert HOP2 not in printed
     ent = recall_memory("what did we do about memory digest?", staging=staging)
-    assert "key=memorydigest" in ent or SEED in ent
+    assert SEED in ent
+    ent_ids = _printed_card_ids(ent)
+    assert HOP1 not in ent_ids
+    assert HOP2 not in ent_ids
 
 
 def test_recall_typo_id_one_hex_off(staging):
@@ -1109,7 +1120,7 @@ def test_recall_channel_embed_when_fts_misses(staging, monkeypatch):
     assert "mem-20260616-1607-cognitive-directionality" in text
     assert "Casey prefers visual outlines for architecture talks." in text
     assert "one-line:" not in text
-    assert len(_printed_card_ids(text)) <= 10
+    assert len(_printed_card_ids(text)) <= 20
 
 
 CASEY_ID = "mem-20260616-1607-cognitive-directionality"
@@ -1357,8 +1368,8 @@ def test_rerank_embed_shortlist_keeps_twenty_close_scores(tmp_path, monkeypatch)
     assert ids[20] not in text
 
 
-def test_recall_embed_reranks_twenty_candidates_to_ten(tmp_path, monkeypatch):
-    """Cosine only nominates; BGE must be able to lift a later shortlist card into the top 10."""
+def test_recall_embed_reranks_twenty_candidates_to_twenty(tmp_path, monkeypatch):
+    """Cosine nominates 20; BGE keeps that page in rerank order, not day/strength."""
     ids = _write_embed_pool(tmp_path, 24)
     seen: dict[str, int] = {"pairs": 0}
 
@@ -1380,11 +1391,9 @@ def test_recall_embed_reranks_twenty_candidates_to_ten(tmp_path, monkeypatch):
     assert seen["pairs"] == 20
     assert "channel=embed" in text
     assert "channel=id" not in text
-    assert len(printed) == 10
-    assert ids[19] in printed
-    assert ids[10] in printed
-    assert ids[9] not in printed
-    assert ids[0] not in printed
+    assert len(printed) == 20
+    assert printed[0] == ids[19]
+    assert ids[0] in printed
     assert ids[20] not in printed
     assert "pool card 19 uniquepooltoken" in text
     assert "one-line:" not in text
@@ -1411,7 +1420,7 @@ def test_recall_embed_rerank_unavailable_falls_back_to_cosine(tmp_path, monkeypa
     text = recall_memory("qzxnmprefersdeckstructure", staging=tmp_path)
     assert "channel=embed" in text
     assert ids[0] in text
-    assert len(_printed_card_ids(text)) <= 10
+    assert len(_printed_card_ids(text)) <= 20
     assert "channel=miss" not in text
     assert "one-line:" not in text
 
@@ -2363,8 +2372,8 @@ def test_daily_guidance_splits_six_and_spills_to_decisions(tmp_path, monkeypatch
     for rank, row in enumerate(rows, 1):
         row.update(rank=rank, day="2026-08-01")
     normal = recall_memory("balance", staging=tmp_path)
-    assert "channel=key_word_match" in normal
-    assert len(_printed_card_ids(normal)) > 4
+    printed = _printed_card_ids(normal)
+    assert all("decision" not in mid and "procedure" not in mid for mid in printed)
 
 
 def test_daily_guidance_tops_up_the_short_kind(tmp_path, monkeypatch):
@@ -3944,8 +3953,9 @@ def test_time_or_prints_full_bodies(tmp_path):
 
 
 def test_embed_prints_decision_full_body(tmp_path, monkeypatch):
-    """Chat embed keep must print a decision card with its full body, not a stub."""
+    """Chat embed must not print a decision; D/P stay on monthly guidance."""
     decision_id = "mem-2026-08-17-decision-A4E9C8CBE86B"
+    fact_id = "mem-2026-08-17-fact-4E29203F0247"
     daily = tmp_path / "daily"
     daily.mkdir()
     (tmp_path / "weekly").mkdir()
@@ -3957,6 +3967,13 @@ def test_embed_prints_decision_full_body(tmp_path, monkeypatch):
             entity="User",
             body="Decision: user prefers concise review summaries.",
             extra="kind: Decision\nsubject: user\nruling: prefers concise summaries\n",
+        )
+        + "\n"
+        + _block(
+            mem_id=fact_id,
+            type_="fact",
+            entity="Project",
+            body="Factual: concise review summaries stay on the fact card.",
         ),
         encoding="utf-8",
     )
@@ -3975,10 +3992,14 @@ def test_embed_prints_decision_full_body(tmp_path, monkeypatch):
         lambda pairs: [1.0 for _ in pairs],
     )
     text = recall_memory("qzxnmprefersdeckstructure", staging=tmp_path)
+    opened = recall_memory(decision_id, staging=tmp_path)
+    assert decision_id not in text
+    assert "Decision: user prefers concise review summaries." not in text
+    assert fact_id in text
     assert "channel=embed" in text
-    assert decision_id in text
-    assert "Decision: user prefers concise review summaries." in text
     assert "one-line:" not in text
+    assert "channel=id" in opened
+    assert decision_id in opened
 
 
 def test_handle_tool_mixed_cjk_english_prints_each_card_once(tmp_path):
@@ -4094,4 +4115,185 @@ def test_overlapping_recalls_increment_recall_n_twice(tmp_path, monkeypatch):
     drain_stamp_queue()
     parsed = BlockIndex(tmp_path).get(SEED).parsed
     assert float(parsed["recall_n"]) == 2.0
+
+
+def test_chat_keyword_returns_fact_and_event_only(tmp_path):
+    """A shared token on a decision must not dump that card into chat keyword recall."""
+    fact_id = "mem-2026-12-20-fact-aaaaaaaaaaaa"
+    decision_id = "mem-2026-12-20-decision-bbbbbbbbbbbb"
+    daily = tmp_path / "daily"
+    daily.mkdir()
+    (tmp_path / "weekly").mkdir()
+    (tmp_path / "monthly").mkdir()
+    (daily / "2026-12-20.md").write_text(
+        _block(
+            mem_id=fact_id,
+            type_="fact",
+            entity="FactEventOnly",
+            body="Factual: facteventonlytoken lives on the fact.",
+        )
+        + "\n"
+        + _block(
+            mem_id=decision_id,
+            type_="decision",
+            entity="FactEventOnly",
+            body="Decision: facteventonlytoken lives on the decision.",
+            extra="kind: Decision\nsubject: user\nruling: keep decisions off chat recall\n",
+        ),
+        encoding="utf-8",
+    )
+    text = recall_memory("facteventonlytoken", staging=tmp_path)
+    assert "channel=key_word_match" in text
+    assert fact_id in text
+    assert decision_id not in text
+    opened = recall_memory(decision_id, staging=tmp_path)
+    assert "channel=id" in opened
+    assert decision_id in opened
+
+
+def test_chat_stage3_any_token_is_not_keyword(tmp_path, monkeypatch):
+    """One kept token must not win chat keyword; embed or miss is the fallback."""
+    daily = tmp_path / "daily"
+    daily.mkdir()
+    (tmp_path / "weekly").mkdir()
+    (tmp_path / "monthly").mkdir()
+    mem_id = "mem-2026-12-21-fact-cccccccccccc"
+    (daily / "2026-12-21.md").write_text(
+        _block(
+            mem_id=mem_id,
+            type_="fact",
+            entity="Outing",
+            body="Factual: picnic blanket packed.",
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("recall.tools._scale_embed_locate", lambda *_a, **_k: None)
+    text = recall_memory("picnic umbrella", staging=tmp_path)
+    assert "channel=key_word_match" not in text
+    guided = recall_memory("picnic umbrella", staging=tmp_path, mode="guidance")
+    assert mem_id not in guided or "channel=key_word_match" not in guided
+
+
+def test_channel_embed_skips_keyword_ladder(tmp_path, monkeypatch):
+    """channel=embed must ignore a Stage 1 substring hit and go straight to embedding."""
+    mem_id = "mem-2026-12-22-fact-dddddddddddd"
+    daily = tmp_path / "daily"
+    daily.mkdir()
+    (tmp_path / "weekly").mkdir()
+    (tmp_path / "monthly").mkdir()
+    (daily / "2026-12-22.md").write_text(
+        _block(
+            mem_id=mem_id,
+            type_="fact",
+            entity="EmbedSkip",
+            body="Factual: embedskiptoken is a substring hit.",
+        ),
+        encoding="utf-8",
+    )
+
+    def _stub_encode(texts):
+        return [[1.0, 0.0] for _text in texts]
+
+    monkeypatch.setattr("recall.embed._encode_texts", _stub_encode)
+    monkeypatch.setattr("recall.tools._encode_texts", _stub_encode)
+    monkeypatch.setattr("recall.tools._scale_embed_locate", lambda *_a, **_k: None)
+    monkeypatch.setattr("recall.embed_cache.search_cache", lambda *_a, **_k: [])
+    monkeypatch.setattr("recall.embed_cache.load_cache", lambda: {})
+    monkeypatch.setattr("recall.tools.score_guidance_pairs", lambda pairs: [1.0 for _ in pairs])
+    keyword = recall_memory("embedskiptoken", staging=tmp_path)
+    embed = recall_memory("embedskiptoken", staging=tmp_path, channel="embed")
+    assert "channel=key_word_match" in keyword
+    assert "channel=embed" in embed
+    assert mem_id in embed
+
+
+def test_embed_overflow_hint_and_k_raise(tmp_path, monkeypatch):
+    """A capped embed page must tell the agent the answer used k memories."""
+    ids = _write_embed_pool(tmp_path, 24)
+    monkeypatch.setattr("recall.embed._encode_texts", _stub_pool_encode)
+    monkeypatch.setattr("recall.tools._encode_texts", _stub_pool_encode)
+    monkeypatch.setattr("recall.tools._scale_embed_locate", lambda *_a, **_k: None)
+    monkeypatch.setattr("recall.embed_cache.search_cache", lambda *_a, **_k: [])
+    monkeypatch.setattr("recall.embed_cache.load_cache", lambda: {})
+    monkeypatch.setattr(
+        "recall.tools.score_guidance_pairs",
+        lambda pairs: [float(len(pairs) - i) for i in range(len(pairs))],
+    )
+    page = recall_memory("qzxnmprefersdeckstructure", staging=tmp_path)
+    printed = _printed_card_ids(page)
+    assert "channel=embed" in page
+    assert len(printed) == 20
+    assert "20" in page
+    assert "larger" in page.casefold() or "more" in page.casefold()
+    raised = recall_memory("qzxnmprefersdeckstructure", staging=tmp_path, k=24)
+    assert len(_printed_card_ids(raised)) == 24
+    assert ids[23] in raised
+    tool = handle_tool(
+        "recall_memory",
+        {"query": "qzxnmprefersdeckstructure", "channel": "embed", "k": 20},
+        staging=tmp_path,
+    )
+    assert "channel=embed" in tool
+    assert len(_printed_card_ids(tool)) == 20
+
+
+def test_chat_embed_runs_when_gate_closed(tmp_path, monkeypatch):
+    """Chat embed fallback must run after a keyword miss even if the 20% gate is closed."""
+    ids = _write_embed_pool(tmp_path, 3)
+    monkeypatch.setattr("recall.tools.embed_enabled", lambda *_a, **_k: False)
+    monkeypatch.setattr("recall.embed._encode_texts", _stub_pool_encode)
+    monkeypatch.setattr("recall.tools._encode_texts", _stub_pool_encode)
+    monkeypatch.setattr("recall.tools._scale_embed_locate", lambda *_a, **_k: None)
+    monkeypatch.setattr("recall.embed_cache.search_cache", lambda *_a, **_k: [])
+    monkeypatch.setattr("recall.embed_cache.load_cache", lambda: {})
+    monkeypatch.setattr("recall.tools.score_guidance_pairs", lambda pairs: [1.0 for _ in pairs])
+    text = recall_memory("qzxnmprefersdeckstructure", staging=tmp_path)
+    assert "channel=embed" in text
+    assert ids[0] in text
+
+
+def test_recall_schema_exposes_channel_and_embed_k():
+    """The tool schema must teach channel=embed, default k=20, and the overflow hint."""
+    from recall.tools import RECALL_TRIGGER
+
+    schema = next(row for row in TOOL_SCHEMAS if row["name"] == "recall_memory")
+    props = schema["parameters"]["properties"]
+    assert "channel" in props
+    assert props["k"]["default"] == 20
+    copy = " ".join([schema["description"], RECALL_TRIGGER, str(props)])
+    assert "channel=embed" in copy or "embed" in copy
+    assert "20" in copy
+    assert "session_search" in copy
+
+
+def test_load_cache_memo_invalidates_on_save(tmp_path, monkeypatch):
+    """A second in-process load must reuse the parsed cache; save_cache forces a reload."""
+    from recall import embed_cache
+
+    cache_dir = tmp_path / "embeddings"
+    cache_dir.mkdir()
+    monkeypatch.setattr(embed_cache, "_cache_root", lambda: cache_dir)
+    first = {"mem-a": {"embedding": [1.0, 0.0], "hash": "aaa"}}
+    embed_cache.save_cache(first)
+    reads = {"n": 0}
+    original = Path.read_text
+
+    def _counted(self, *args, **kwargs):
+        if self.name == "embed-cache.json":
+            reads["n"] += 1
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", _counted)
+    loaded = embed_cache.load_cache()
+    assert loaded["mem-a"]["hash"] == "aaa"
+    assert reads["n"] == 1
+    again = embed_cache.load_cache()
+    assert again["mem-a"]["hash"] == "aaa"
+    assert reads["n"] == 1
+    embed_cache.save_cache({"mem-a": {"embedding": [0.0, 1.0], "hash": "bbb"}})
+    reloaded = embed_cache.load_cache()
+    assert reloaded["mem-a"]["hash"] == "bbb"
+    assert reads["n"] == 2
+    hits = embed_cache.search_cache([0.0, 1.0], k=1)
+    assert hits and hits[0][0] == "mem-a"
 
