@@ -187,8 +187,10 @@ def test_system_prompt_band_c_weekday_ladder_not_whole_week():
     """Keep implementation details out of the decision about when to retrieve."""
     text = MyMemoryProvider().system_prompt_block()
     assert "Band " not in text and "daily YAML" not in text
-    assert "Keyword lookup of daily memory cards is recall_memory" in text
-    assert "read_file" in text
+    assert "fact and event cards" in text
+    assert "decisions, preferences, workflows, constraints, exceptions, and procedures" in text
+    assert "Keyword lookup of daily memory cards is recall_memory" not in text
+    assert "Do not call it merely to answer a factual question" not in text
     assert "expand_memory" not in text and "live roster" in text
 
 
@@ -202,12 +204,18 @@ def test_system_prompt_names_bands_by_visible_header():
     assert text.startswith(RECALL_TRIGGER)
     assert "distinctive" in RECALL_TRIGGER
     assert "confirm" in RECALL_TRIGGER
-    assert "summarise" in RECALL_TRIGGER or "summarize" in RECALL_TRIGGER
+    assert "还餐具" in RECALL_TRIGGER
+    assert "提醒" in RECALL_TRIGGER
+    assert "same meaning as 还餐具 or 无故缺席" in RECALL_TRIGGER
+    assert "same meaning as 提醒 or 家长" in RECALL_TRIGGER
     assert "跟昨天一样" in text
+    assert "same meaning as 跟昨天一样" in text
     # A later "always fetch" body line would undo the trigger's skip rule.
     assert "summaries, not card bodies" not in text
     assert "if a fact, procedure, or decision is needed" not in text
-    assert "does not already state" in text
+    assert "summarise" not in text and "summarize" not in text
+    assert "does not already state" not in text
+    assert "Do not call it merely to answer a factual question" not in text
     assert "Channel 4" not in text
     assert not re.search(r"(?<!\()Band [A-D]\b", text)
 
@@ -670,8 +678,10 @@ def test_recall_tool_schema_exposes_optional_time_bounds():
     assert "time_from" in props and "time_to" in props
     assert "time_from" not in schema["parameters"]["required"]
     assert "time_to" not in schema["parameters"]["required"]
-    assert "not the week span" in schema["description"]
-    assert "filled through this same call" in schema["description"]
+    assert "not the week span" not in schema["description"]
+    assert "not the week span" in props["time_from"]["description"]
+    assert "not the week span" in props["time_to"]["description"]
+    assert "filled through this same call" not in schema["description"]
     assert "that block's ISO start and end" not in schema["description"]
 
 
@@ -711,12 +721,15 @@ def test_monthly_guidance_schema_requires_the_task_and_a_confirmation():
     )
     description = schema["description"].casefold()
     assert schema["parameters"]["required"] == ["query"]
+    assert "look up past decisions, preferences, workflows, constraints, exceptions, and procedures" in description
     assert "before acting" in description
     assert "uncertain" in description
     assert "ask the user" in description
+    assert "do not call it merely to answer a factual question" not in description
     prompt = MyMemoryProvider().system_prompt_block().casefold()
     assert "mymemory_monthly_guidance" in prompt
     assert "ask the user whether to use it" in prompt
+    assert "do not call it merely to answer a factual question" not in prompt
 
 
 def test_handle_monthly_guidance_returns_the_tool_payload(monkeypatch, tmp_path):

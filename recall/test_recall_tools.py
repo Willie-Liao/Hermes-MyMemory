@@ -1043,13 +1043,12 @@ def test_recall_tool_schema_exposes_optional_time_bounds():
     assert "time_from" in props and "time_to" in props
     assert "time_from" not in schema["parameters"]["required"]
     assert "time_to" not in schema["parameters"]["required"]
-    assert "not the week span" in schema["description"]
+    assert "not the week span" not in schema["description"]
     assert "not the week span" in props["time_from"]["description"]
     assert "not the week span" in props["time_to"]["description"]
     assert "that block's ISO start and end" not in schema["description"]
     time_copy = " ".join(
         [
-            schema["description"],
             props["time_from"]["description"],
             props["time_to"]["description"],
         ]
@@ -1068,18 +1067,27 @@ def test_recall_tool_description_says_when_and_matches_headers():
 
     schema = next(row for row in TOOL_SCHEMAS if row["name"] == "recall_memory")
     desc = schema["description"]
-    assert RECALL_TRIGGER in desc
+    assert RECALL_TRIGGER not in desc
     assert "session_search" in desc
+    assert "fact and event cards" in desc
     assert "pointer" in RECALL_TRIGGER
     assert "mem-" in RECALL_TRIGGER
     assert "distinctive" in RECALL_TRIGGER
     assert "confirm" in RECALL_TRIGGER
-    assert "summarise" in RECALL_TRIGGER or "summarize" in RECALL_TRIGGER
+    assert "还餐具" in RECALL_TRIGGER
+    assert "提醒" in RECALL_TRIGGER
+    assert "same meaning as 还餐具 or 无故缺席" in RECALL_TRIGGER
+    assert "same meaning as 提醒 or 家长" in RECALL_TRIGGER
+    assert "summarise" not in RECALL_TRIGGER and "summarize" not in RECALL_TRIGGER
     query_desc = schema["parameters"]["properties"]["query"]["description"]
     assert "distinctive" in query_desc
     assert "confirm" in query_desc
+    assert "还餐具" in query_desc
+    assert "提醒" in query_desc
+    assert "same meaning as 还餐具 or 无故缺席" in query_desc
+    assert "same meaning as 提醒 or 家长" in query_desc
+    assert "summarise" not in query_desc and "summarize" not in query_desc
     assert "Band " not in desc
-    assert "recall_memory" in desc
     assert "Use file search on memory files only if retrieval is insufficient" not in desc
     assert "Channel 4" not in desc
     assert "expand_memory" not in {row["name"] for row in TOOL_SCHEMAS}
@@ -1087,6 +1095,8 @@ def test_recall_tool_description_says_when_and_matches_headers():
     assert "expand_memory" not in desc
     assert "related cards expand up to depth 2" not in desc
     assert "full bodies" in desc
+    assert "decisions, procedures, preferences" not in desc
+    assert "not the week span" not in desc
     for field in ("time_from", "time_to"):
         assert not re.search(
             r"(?<!\()Band [A-D]\b", schema["parameters"]["properties"][field]["description"]
@@ -4254,16 +4264,17 @@ def test_chat_embed_runs_when_gate_closed(tmp_path, monkeypatch):
 
 def test_recall_schema_exposes_channel_and_embed_k():
     """The tool schema must teach channel=embed, default k=20, and the overflow hint."""
-    from recall.tools import RECALL_TRIGGER
-
     schema = next(row for row in TOOL_SCHEMAS if row["name"] == "recall_memory")
     props = schema["parameters"]["properties"]
     assert "channel" in props
     assert props["k"]["default"] == 20
-    copy = " ".join([schema["description"], RECALL_TRIGGER, str(props)])
-    assert "channel=embed" in copy or "embed" in copy
-    assert "20" in copy
-    assert "session_search" in copy
+    k_desc = props["k"]["description"]
+    channel_desc = props["channel"]["description"]
+    assert "Default 20" in k_desc
+    assert "based on 20 memories" in k_desc
+    assert "Pass embed" in channel_desc or "channel=embed" in channel_desc
+    assert "20" in channel_desc
+    assert "session_search" in schema["description"]
 
 
 def test_load_cache_memo_invalidates_on_save(tmp_path, monkeypatch):

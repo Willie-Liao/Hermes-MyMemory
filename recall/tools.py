@@ -2340,16 +2340,19 @@ def render_bands(
 # Why: a task can depend on an old procedure even when the match is uncertain.
 # The tool decides whether any card applies. The agent must not skip the call
 # because it is unsure, and must not follow a card it cannot confidently apply.
+# Monthly guidance is the decision/preference/procedure lookup; fact questions
+# belong on recall_memory, so this rule states that focus instead of a skip.
 GUIDANCE_TASK_RULE = (
-    "When the user asks you to do, draft, change, send, plan, decide, or otherwise "
-    "perform a task, call mymemory_monthly_guidance before acting whenever the task "
-    "could depend on a past decision, preference, workflow, constraint, exception, "
-    "or procedure, including when you are uncertain whether any past guidance applies. "
-    "Do not call it merely to answer a factual question. "
-    "After it returns a procedure or decision, follow that card only when it clearly "
-    "applies to this task. If you are uncertain whether to use a procedure or decision, "
-    "say that monthly guidance retrieved it, state the specific uncertainty, and ask "
-    "the user whether to use it before following it or completing the task."
+    "mymemory_monthly_guidance looks up past decisions, preferences, workflows, "
+    "constraints, exceptions, and procedures. When the user asks you to do, draft, "
+    "change, send, plan, decide, or otherwise perform a task, call "
+    "mymemory_monthly_guidance before acting whenever the task could depend on "
+    "that past guidance, including when you are uncertain whether any past "
+    "guidance applies. After it returns a procedure or decision, follow that card "
+    "only when it clearly applies to this task. If you are uncertain whether to "
+    "use a procedure or decision, say that monthly guidance retrieved it, state "
+    "the specific uncertainty, and ask the user whether to use it before "
+    "following it or completing the task."
 )
 
 GUIDANCE_UNCERTAINTY = (
@@ -2623,33 +2626,26 @@ def monthly_guidance(
     )
 
 
-# Why: routing on the query wording alone either refetches a fact the bands
-# already state, or treats a matching name as the answer. The check is whether
-# the injected text states the recipient, wording, decision, or day. A line
-# that only names the same person is a pointer, so the card still has to be fetched.
-# A general word such as 提醒 also floods Channel 2/3; the agent must summarise a
-# distinctive query from the latest message or confirm with the user first.
+# Why: a skip-first trigger left recall_memory undefined, so the agent treated
+# a matching name as the historical detail or queried with a general word.
+# Call when a beforementioned clue or a judged past connection appears; the
+# query must be distinctive, and Chinese examples also cover same-meaning text.
 RECALL_TRIGGER = (
-    "Use facts already established in the conversation or supplied memory without "
-    "fetching them again. If that context does not already state a needed historical "
-    "detail, call recall_memory by topic, person, date or mem- ID. A name or date "
-    "alone is a pointer, not evidence. "
-    "Query with distinctive names, objects, or original phrases such as 还餐具 or "
-    "无故缺席, not a general word alone such as 提醒, reminder, digest, or 家长. "
-    "If the latest user message is only general words, read that latest message and "
-    "summarise a distinctive query from it. If the latest message still does not "
-    "yield a distinctive query, ask the user to confirm what to look up before "
-    "calling recall_memory. "
-    "Keyword lookup of daily memory cards is recall_memory. Open a known card path "
-    "with read_file when the original source needs inspection. Daily keyword lookup "
-    "returns matching fact and event cards with full bodies and each card's "
-    "session_search pins. Decision and procedure cards stay on monthly guidance. "
-    "If keyword misses, embedding returns the top 20 fact and event cards. "
-    "Pass channel=embed to skip keyword and go straight to embedding. "
-    "When that embed page is capped, tell the user the answer is based on 20 "
-    "memories and call again with a larger k if they need more. "
-    "For exact past chat wording call session_search with those arguments instead "
-    "of a fresh query."
+    "recall_memory looks up past fact and event cards: people, topics, facts, "
+    "events, and dates from earlier days and chats. Call recall_memory when the "
+    "user mentions a topic, person, fact, date, or other clue that was mentioned "
+    "before, or when you judge that what the user mentioned may connect to a past "
+    "fact or event. A name or date in the conversation or supplied memory is a "
+    "pointer, not the historical detail itself. Use a historical detail already "
+    "stated in this conversation without fetching it again. The recall_memory "
+    "query must not be general or vague. Use a distinctive name, object, date, "
+    "mem- id, or the user's original phrase. 还餐具 and 无故缺席 are examples of a "
+    "distinctive query. A user message with the same meaning as 还餐具 or 无故缺席 is "
+    "also a distinctive query. 提醒, reminder, digest, and 家长 are examples of a "
+    "general word. A user message with the same meaning as 提醒 or 家长 is also a "
+    "general word. If the latest user message does not yield a distinctive query, "
+    "ask the user to confirm what to look up before calling recall_memory. A "
+    "printed mem- id opens that card."
 )
 
 _TIME_ARG_HINT = (
@@ -2663,12 +2659,26 @@ TOOL_SCHEMAS = [
     {
         "name": "recall_memory",
         "description": (
-            "Look up the user's long-term memory cards: people, projects, "
-            "decisions, procedures, preferences, and events digested from earlier "
-            "days and chats. "
-            + RECALL_TRIGGER
-            + " For time_from and time_to, " + _TIME_ARG_HINT
-            + " Located cards are filled through this same call with full bodies and session_search pins."
+            "Look up past fact and event cards: people, topics, facts, events, "
+            "and dates digested from earlier days and chats. Call this tool when "
+            "the user mentions a topic, person, fact, date, or other clue that "
+            "was mentioned before, or when you judge that what the user mentioned "
+            "may connect to a past fact or event. A general or vague query is "
+            "forbidden. Do not pass a general word alone. 提醒, reminder, digest, "
+            "and 家长 are examples of a general word. A user message with the same "
+            "meaning as 提醒 or 家长 is also a general word. Pass a distinctive "
+            "name, object, date, mem- id, or the user's original phrase. 还餐具 and "
+            "无故缺席 are examples of a distinctive query. A user message with the "
+            "same meaning as 还餐具 or 无故缺席 is also a distinctive query. If the "
+            "latest user message does not yield a distinctive query, ask the user "
+            "to confirm what to look up before calling. If that confirmation is "
+            "still general or unclear, ask the user again and wait; do not call "
+            "with a guessed vague query. This tool returns matching fact and "
+            "event cards with full bodies and each card's session_search pins. A "
+            "printed mem- id opens that card. Open a known card path with "
+            "read_file when the original source needs inspection. For exact past "
+            "chat wording call session_search with those arguments instead of a "
+            "fresh query."
         ),
         "parameters": {
             "type": "object",
@@ -2676,12 +2686,18 @@ TOOL_SCHEMAS = [
                 "query": {
                     "type": "string",
                     "description": (
-                        "Distinctive entity name, object, or the user's original "
-                        "phrase (any language), not a general word alone. If the "
-                        "latest user message is only general words, summarise a "
-                        "distinctive query from that message or ask the user to "
-                        "confirm. A printed mem- id, or several mem- ids, opens "
-                        "those cards directly."
+                        "Distinctive entity name, object, date, mem- id, or the "
+                        "user's original phrase (any language). 还餐具 and 无故缺席 are "
+                        "examples of a distinctive query. A user message with the "
+                        "same meaning as 还餐具 or 无故缺席 is also a distinctive query. "
+                        "提醒, reminder, digest, and 家长 are examples of a general "
+                        "word. A user message with the same meaning as 提醒 or 家长 "
+                        "is also a general word. A general or vague query is "
+                        "forbidden. If the latest user message does not yield a "
+                        "distinctive query, ask the user to confirm what to look "
+                        "up. If that confirmation is still general or unclear, ask "
+                        "again and wait. A printed mem- id, or several mem- ids, "
+                        "opens those cards directly."
                     ),
                 },
                 "k": {
@@ -2689,14 +2705,18 @@ TOOL_SCHEMAS = [
                     "default": 20,
                     "description": (
                         "Embed page size. Default 20. Raise this when the user "
-                        "asks for more memories after a capped embed answer."
+                        "asks for more memories after a capped embed answer. When "
+                        "that embed page is capped, tell the user the answer is "
+                        "based on 20 memories."
                     ),
                 },
                 "channel": {
                     "type": "string",
                     "description": (
                         "Optional. Omit for the default keyword then embed ladder. "
-                        "Pass embed to skip keyword and search by embedding."
+                        "If keyword misses, embedding returns the top 20 fact and "
+                        "event cards. Pass embed to skip keyword and search by "
+                        "embedding."
                     ),
                 },
                 "time_from": {

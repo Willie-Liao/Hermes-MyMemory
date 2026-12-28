@@ -47,16 +47,16 @@ from recall.tools import GUIDANCE_TASK_RULE, GUIDANCE_UNCERTAINTY, RECALL_TRIGGE
 # Why: a band rule the agent cannot map to a visible header is never applied.
 # Every band is named by its printed header (which also carries its recall
 # arguments), and the trigger sentence comes first so the agent knows when to
-# recall before it reads how. The body must not undo the trigger's skip rule:
-# a later "bands are not card bodies, fetch whenever a fact is needed" line
-# wins over the earlier skip and refetches facts a wrap line already states.
+# recall before it reads how. Follow-ups such as 跟昨天一样 are examples; a
+# same-meaning message is also a follow-up, or the agent would miss the rule.
 _SYSTEM_PROMPT_BLOCK = (
     RECALL_TRIGGER + "\n"
     + GUIDANCE_TASK_RULE + "\n"
-    "Interpret follow-ups like 跟昨天一样 in context. Apply preferences and procedures "
-    "only when relevant; current instructions take precedence. They are not evidence "
-    "that an event occurred. Use an authoritative source for current data such as a "
-    "live roster. State uncertainty rather than inventing details. "
+    "Interpret follow-ups in context. 跟昨天一样 is an example of a follow-up. A user "
+    "message with the same meaning as 跟昨天一样 is also a follow-up. Apply preferences "
+    "and procedures only when relevant; current instructions take precedence. They "
+    "are not evidence that an event occurred. Use an authoritative source for current "
+    "data such as a live roster. State uncertainty rather than inventing details. "
     "MEMORY.md and USER.md are already in the system prompt."
 )
 
@@ -436,18 +436,18 @@ class MyMemoryProvider(MemoryProvider):
             {
                 "name": "mymemory_monthly_guidance",
                 "description": (
-                    "Required before you act on a task. When the user asks you to do, "
-                    "draft, change, send, plan, decide, or otherwise perform a task, "
-                    "call mymemory_monthly_guidance before acting whenever that task "
-                    "could depend on a past decision, preference, workflow, constraint, "
-                    "exception, or procedure. Call it even when you are uncertain whether "
-                    "any past guidance applies; an empty result means none applies. "
-                    "Do not call it merely to answer a factual question. "
-                    "After it returns a procedure or decision, follow that card only when "
-                    "it clearly applies. If you are uncertain whether to use a procedure "
-                    "or decision, say that monthly guidance retrieved it, state the "
-                    "specific uncertainty, and ask the user whether to use it before "
-                    "following it or completing the task."
+                    "Look up past decisions, preferences, workflows, constraints, "
+                    "exceptions, and procedures. Required before you act on a task. "
+                    "When the user asks you to do, draft, change, send, plan, decide, "
+                    "or otherwise perform a task, call mymemory_monthly_guidance before "
+                    "acting whenever that task could depend on that past guidance. Call "
+                    "it even when you are uncertain whether any past guidance applies; "
+                    "an empty result means none applies. After it returns a procedure "
+                    "or decision, follow that card only when it clearly applies. If you "
+                    "are uncertain whether to use a procedure or decision, say that "
+                    "monthly guidance retrieved it, state the specific uncertainty, and "
+                    "ask the user whether to use it before following it or completing "
+                    "the task."
                 ),
                 "parameters": {
                     "type": "object",
