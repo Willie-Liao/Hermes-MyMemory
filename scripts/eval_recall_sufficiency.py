@@ -12,6 +12,10 @@ the same names left behind. Live model calls stay out of pytest.
 Pulls /root/.hermes/memories/staging from tencent-hermes when the staging
 directory is missing, or when --pull is set. Cards are never written into
 the repo. Set REAL_LLM_TEST=0 to print skipped=true and exit 0.
+
+The default live path is the MiniMax-CN cost run: each acceptance question
+once as a one-shot recall and once through the checkpoint loop. Pass
+--first-choice to keep the older Inferway first-tool-choice grid.
 """
 
 from __future__ import annotations
@@ -20,9 +24,13 @@ import argparse
 import json
 import os
 import re
+import ssl
+import statistics
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
@@ -34,6 +42,11 @@ PACK = Path(__file__).resolve().parent.parent
 AGENT = PACK.parent
 MODEL = "deepseek/deepseek-v4.1-flash-1017-zdr"
 BASE_URL = "https://api.inferway.ai/v1"
+MINIMAX_MODEL = "MiniMax-M3.1-Flash"
+_COST_GATE = 2.0
+_MAX_COST_TURNS = 12
+_ID_LINE_RE = re.compile(r"(?m)^id:\s*(mem-\S+)\s*$")
+_CHECKPOINT_RE = re.compile(r"(?m)^checkpoint_id:\s*(\S+)\s*$")
 FREEZE_DAY = date(2026, 11, 23)
 HOLDOUT = (
     ("daily", "2026-11-23.md"),
@@ -93,6 +106,69 @@ CONTROLS: list[dict[str, str]] = [
         "label": "unrelated",
         "query": "用一句话解释 Python 里 list 和 tuple 的差别",
         "expect": "none",
+    },
+]
+
+# Acceptance questions for the MiniMax-CN latency/token verdict. Facts stay in
+# the Tencent snapshot; this list only names the question and the intended path.
+COST_CASES: list[dict[str, str]] = [
+    {
+        "label": "direct_first",
+        "kind": "direct",
+        "query": "11月22日给陈老师的那条消息，是在问学校哪一步能不能过、好去办离校？",
+        "bands": "sufficient",
+    },
+    {
+        "label": "indirect_second",
+        "kind": "indirect",
+        "query": "给 Oscar 爸爸的那条消息里，手机规则是怎么定的？",
+        "bands": "insufficient",
+        "insufficient_from": "oscar_father",
+    },
+    {
+        "label": "embed_escalation",
+        "kind": "embed",
+        "query": "家长问的那笔奖学金三百块，到底是发给谁的什么钱？",
+        "bands": "insufficient",
+        "insufficient_from": "nina_scholarship",
+    },
+    {
+        "label": "time_filter",
+        "kind": "time",
+        "query": "Antonio 11月18日的写作补考安排在哪里？",
+        "bands": "insufficient",
+        "insufficient_from": "antonio_exam",
+    },
+    {
+        "label": "overlap_ab_abcd",
+        "kind": "overlap",
+        "query": "Oscar 手机被没收那次，行为报告发给了谁？给 Oscar 爸爸的那条消息里手机规则又是怎么定的？",
+        "bands": "insufficient",
+        "insufficient_from": "oscar_report",
+    },
+    {
+        "label": "repeated_stop",
+        "kind": "repeat",
+        "query": "家长问 Zoe 那笔 999 元是什么钱？",
+        "bands": "sufficient",
+    },
+    {
+        "label": "missing_memory",
+        "kind": "missing",
+        "query": "上周三体育课谁把篮球忘在器材室了？",
+        "bands": "sufficient",
+    },
+    {
+        "label": "original_source",
+        "kind": "original_source",
+        "query": "把上次聊天记录里我说牛肉汤原料的原文找出来，要聊天原文",
+        "bands": "sufficient",
+    },
+    {
+        "label": "multiple_subjects",
+        "kind": "multi",
+        "query": "陈老师那条离校消息在问哪一步，以及 Nina 那笔 300 元是什么钱？",
+        "bands": "sufficient",
     },
 ]
 
@@ -186,15 +262,97 @@ def _boot_imports() -> tuple[Any, Any, list[dict[str, Any]]]:
     return provider_mod, render_bands, TOOL_SCHEMAS
 
 
+def _env_file_values() -> dict[str, str]:
+    """Read ~/.hermes/.env into a dict so later loaders never print secrets."""
+    env_path = Path.home() / ".hermes" / ".env"
+    values: dict[str, str] = {}
+    if not env_path.is_file():
+        return values
+    for raw in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        if line.startswith("export "):
+            line = line[7:].strip()
+        key, _, val = line.partition("=")
+        key = key.strip()
+        val = val.strip().strip('"').strip("'")
+        if key:
+            values[key] = val
+    return values
+
+
 def _load_key() -> str:
     """Read the Inferway key from the Hermes env file and never print it."""
-    env_path = Path.home() / ".hermes" / ".env"
-    if not env_path.is_file():
-        raise SystemExit(f"missing {env_path}")
-    for line in env_path.read_text(encoding="utf-8").splitlines():
-        if line.startswith("INFERWAY_API_KEY="):
-            return line.split("=", 1)[1].strip().strip('"').strip("'")
-    raise SystemExit("INFERWAY_API_KEY is not in ~/.hermes/.env")
+    values = _env_file_values()
+    key = (os.environ.get("INFERWAY_API_KEY") or values.get("INFERWAY_API_KEY") or "").strip()
+    if not key:
+        raise SystemExit("INFERWAY_API_KEY is not in ~/.hermes/.env")
+    return key
+
+
+def _load_minimax_key() -> str:
+    """Read the MiniMax China key without printing it.
+
+    The cost verdict must use the same credential Hermes already uses for
+    local chat, not the Inferway worker key.
+    """
+    values = _env_file_values()
+    key = (
+        os.environ.get("MINIMAX_CN_API_KEY")
+        or values.get("MINIMAX_CN_API_KEY")
+        or ""
+    ).strip()
+    if not key:
+        raise SystemExit("MINIMAX_CN_API_KEY is not in ~/.hermes/.env")
+    return key
+
+
+def _minimax_messages_url() -> str:
+    """Build the MiniMax China Anthropic messages URL from the live Hermes env.
+
+    Local chat already talks to this Anthropic-compatible path; the cost run
+    must not fall back to the Inferway OpenAI client.
+    """
+    values = _env_file_values()
+    explicit = (
+        os.environ.get("MINIMAX_CN_ANTHROPIC_URL")
+        or values.get("MINIMAX_CN_ANTHROPIC_URL")
+        or ""
+    ).strip().rstrip("/")
+    if explicit:
+        if explicit.endswith("/v1/messages"):
+            return explicit
+        return f"{explicit}/v1/messages"
+    base = (
+        os.environ.get("MINIMAX_CN_BASE_URL")
+        or values.get("MINIMAX_CN_BASE_URL")
+        or "https://api.minimax.chat/anthropic"
+    ).strip().rstrip("/")
+    if base.endswith("/v1"):
+        base = base[: -len("/v1")]
+    if base.endswith("/anthropic"):
+        return f"{base}/v1/messages"
+    return f"{base}/anthropic/v1/messages"
+
+
+def _minimax_chat_model() -> str:
+    """Use the live Hermes MiniMax chat default unless config.yaml names another."""
+    cfg = Path.home() / ".hermes" / "config.yaml"
+    if not cfg.is_file():
+        return MINIMAX_MODEL
+    in_model = False
+    for raw in cfg.read_text(encoding="utf-8").splitlines():
+        if raw.startswith("model:"):
+            in_model = True
+            continue
+        if in_model and raw and not raw.startswith(" ") and not raw.startswith("\t"):
+            break
+        if in_model and raw.strip().startswith("default:"):
+            name = raw.split(":", 1)[1].strip().strip('"').strip("'")
+            if name:
+                return name
+    return MINIMAX_MODEL
 
 
 def ensure_staging(path: Path, pull: bool) -> None:
@@ -211,7 +369,7 @@ def ensure_staging(path: Path, pull: bool) -> None:
         [
             "ssh",
             "tencent-hermes",
-            "tar -C /root/.hermes/memories/staging -czf - .",
+            "sudo tar -C /root/.hermes/memories/staging -czf - .",
         ],
         stdout=subprocess.PIPE,
     )
@@ -597,6 +755,553 @@ def prepare(staging: Path, render_bands: Any) -> tuple[str, dict[str, str], list
     return bands, insufficient, notes
 
 
+def _anthropic_tools(recall_schema: dict[str, Any]) -> list[dict[str, Any]]:
+    """Expose recall plus a filesystem search so grep attempts can be counted.
+
+    Managed-memory grep is a pass/fail signal for this run; hiding the search
+    tool would make a zero grep count meaningless.
+    """
+    search = {
+        "name": "search_files",
+        "description": (
+            "Search files by path or keyword. Do not use this on daily, weekly, "
+            "or monthly staging folders; those stores are retrieved through "
+            "recall_memory."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "pattern": {"type": "string"},
+                "query": {"type": "string"},
+            },
+        },
+    }
+    session = {
+        "name": "session_search",
+        "description": (
+            "Search past Hermes conversations for exact chat wording. Use when "
+            "the user wants the original transcript, not a memory card."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string"},
+                "limit": {"type": "integer"},
+            },
+            "required": ["query"],
+        },
+    }
+    recall = {
+        "name": recall_schema["name"],
+        "description": recall_schema["description"],
+        "input_schema": recall_schema["parameters"],
+    }
+    return [recall, session, search]
+
+
+def _ssl_context() -> ssl.SSLContext:
+    """Verify MiniMax TLS with certifi when this Python has no system CA file.
+
+    The python.org macOS build leaves openssl_cafile missing, which would
+    otherwise score every live cost call as a transport error.
+    """
+    try:
+        import certifi
+
+        return ssl.create_default_context(cafile=certifi.where())
+    except Exception:
+        return ssl.create_default_context()
+
+
+def _usage_pair(body: dict[str, Any]) -> tuple[int, int]:
+    """Count MiniMax prompt tokens including cache reads of earlier card bodies.
+
+    Later turns often report a small input_tokens plus cache_read_input_tokens.
+    Ignoring the cache would hide the history re-read the cost gate is measuring.
+    """
+    usage = body.get("usage") or {}
+    prompt = int(usage.get("input_tokens") or usage.get("prompt_tokens") or 0)
+    prompt += int(usage.get("cache_read_input_tokens") or 0)
+    prompt += int(usage.get("cache_creation_input_tokens") or 0)
+    completion = int(usage.get("output_tokens") or usage.get("completion_tokens") or 0)
+    return prompt, completion
+
+
+def _minimax_complete(
+    *,
+    url: str,
+    key: str,
+    model: str,
+    system: str,
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]],
+    tool_choice: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Call MiniMax China once and retry a single transport failure.
+
+    A timeout must not be scored as a skip; the cost table needs the tokens
+    from the call that actually answered.
+    """
+    payload: dict[str, Any] = {
+        "model": model,
+        "max_tokens": 4096,
+        "system": system,
+        "messages": messages,
+        "tools": tools,
+    }
+    if tool_choice is not None:
+        payload["tool_choice"] = tool_choice
+    data = json.dumps(payload).encode("utf-8")
+    last_error = ""
+    started = time.perf_counter()
+    for attempt in (1, 2, 3):
+        req = urllib.request.Request(
+            url,
+            data=data,
+            method="POST",
+            headers={
+                "content-type": "application/json",
+                "x-api-key": key,
+                "anthropic-version": "2023-06-01",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=120, context=_ssl_context()) as resp:
+                body = json.loads(resp.read().decode("utf-8") or "{}")
+            prompt, completion = _usage_pair(body)
+            return {
+                "body": body,
+                "error": "",
+                "latency_ms": int((time.perf_counter() - started) * 1000),
+                "prompt_tokens": prompt,
+                "completion_tokens": completion,
+            }
+        except urllib.error.HTTPError as exc:
+            err_body = ""
+            try:
+                err_body = exc.read().decode("utf-8", errors="replace")[:300]
+            except Exception:
+                err_body = ""
+            last_error = f"HTTPError {exc.code}: {err_body}"
+        except Exception as exc:  # noqa: BLE001 — one transport retry, then record it
+            last_error = f"{type(exc).__name__}: {exc}"
+        if attempt < 3:
+            time.sleep(2)
+    return {
+        "body": {},
+        "error": last_error,
+        "latency_ms": int((time.perf_counter() - started) * 1000),
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+    }
+
+
+def _content_blocks(body: dict[str, Any]) -> list[dict[str, Any]]:
+    blocks = body.get("content") or []
+    return [block for block in blocks if isinstance(block, dict)]
+
+
+def _tool_uses(body: dict[str, Any]) -> list[dict[str, Any]]:
+    return [block for block in _content_blocks(body) if block.get("type") == "tool_use"]
+
+
+def _text_answer(body: dict[str, Any]) -> str:
+    parts = [
+        str(block.get("text") or "")
+        for block in _content_blocks(body)
+        if block.get("type") == "text"
+    ]
+    return "\n".join(part for part in parts if part).strip()
+
+
+def _card_ids(text: str) -> list[str]:
+    return _ID_LINE_RE.findall(text or "")
+
+
+def _checkpoint_id(text: str) -> str:
+    match = _CHECKPOINT_RE.search(text or "")
+    return match.group(1) if match else ""
+
+
+def _baseline_system(system: str) -> str:
+    """Drop checkpoint instructions so the one-shot baseline stays a single recall."""
+    kept: list[str] = []
+    for line in system.splitlines():
+        if "checkpoint" in line.casefold() or "accumulated" in line.casefold():
+            continue
+        kept.append(line)
+    return "\n".join(kept)
+
+
+def _execute_cost_tool(
+    name: str,
+    args: dict[str, Any],
+    *,
+    staging: Path,
+    session_id: str,
+    loop: bool,
+    oneshot_done: bool,
+) -> tuple[str, dict[str, Any]]:
+    """Run one tool for the cost conversation and record grep or recall stats.
+
+    Baseline stops after the first recall so the loop is the only path that
+    can submit a checkpoint. A managed-folder search is counted and redirected.
+    """
+    from recall.tools import (
+        _DAILY_SEARCH_TEACH,
+        _is_daily_keyword_search,
+        _recall_then_expand,
+        handle_tool,
+    )
+
+    stats = {
+        "recall_rounds": 0,
+        "novel": 0,
+        "duplicate": 0,
+        "grep_attempts": 0,
+        "decision": "",
+        "stop": "",
+    }
+    if name == "session_search":
+        return "session_search is available; this eval records the call only.\n", stats
+    if name in {"search_files", "grep", "read_file"} or _is_daily_keyword_search(name, args):
+        if _is_daily_keyword_search(name, args) or "staging" in json.dumps(args).lower():
+            stats["grep_attempts"] = 1
+            return _DAILY_SEARCH_TEACH, stats
+        return "ordinary file search is outside this memory eval.\n", stats
+    if name != "recall_memory":
+        return f"unsupported tool {name}\n", stats
+    checkpoint_id = str(args.get("checkpoint_id") or "").strip()
+    decision = str(args.get("decision") or "").strip()
+    if not loop:
+        if oneshot_done:
+            return "baseline already used its one recall_memory call.\n", stats
+        raw = _recall_then_expand(
+            str(args.get("query") or ""),
+            k=int(args.get("k") or 20),
+            staging=staging,
+            time_from=str(args["time_from"]) if args.get("time_from") else None,
+            time_to=str(args["time_to"]) if args.get("time_to") else None,
+            channel=str(args["channel"]) if args.get("channel") else None,
+        )
+        ids = _card_ids(raw)
+        stats["recall_rounds"] = 1
+        stats["novel"] = len(ids)
+        return raw, stats
+    raw = handle_tool(
+        "recall_memory",
+        args,
+        staging=staging,
+        session_id=session_id,
+    )
+    ids = _card_ids(raw)
+    novel_line = ""
+    for line in raw.splitlines():
+        if line.startswith("novel_ids:"):
+            novel_line = line.split(":", 1)[1]
+            break
+    novel_ids = [item.strip() for item in novel_line.split(",") if item.strip()]
+    if checkpoint_id or decision:
+        stats["decision"] = decision
+        if "stop:" in raw:
+            stats["stop"] = next(
+                (line for line in raw.splitlines() if line.startswith("stop:")),
+                "",
+            )
+        if decision == "continue" or (not decision and ids):
+            stats["recall_rounds"] = 1
+            stats["novel"] = len(novel_ids) if novel_ids else 0
+            stats["duplicate"] = max(0, len(ids) - stats["novel"])
+    else:
+        stats["recall_rounds"] = 1
+        stats["novel"] = len(novel_ids) if novel_ids else len(ids)
+    return raw, stats
+
+
+def run_cost_conversation(
+    *,
+    url: str,
+    key: str,
+    model: str,
+    system: str,
+    bands: str,
+    tools: list[dict[str, Any]],
+    query: str,
+    staging: Path,
+    loop: bool,
+    session_id: str,
+) -> dict[str, Any]:
+    """Drive one MiniMax conversation from the user question to the final answer.
+
+    Later turns re-read earlier card bodies from history, so token totals sum
+    every call's prompt tokens rather than only the last completion.
+    """
+    started = time.perf_counter()
+    messages: list[dict[str, Any]] = [
+        {
+            "role": "user",
+            "content": f"<memory-context>\n{bands}\n</memory-context>\n\nUser: {query}",
+        }
+    ]
+    calls: list[dict[str, Any]] = []
+    prompt_sum = 0
+    completion_sum = 0
+    recall_rounds = 0
+    novel = 0
+    duplicate = 0
+    grep_attempts = 0
+    oneshot_done = False
+    awaiting_checkpoint = False
+    history_reread = False
+    first_prompt = 0
+    answer = ""
+    error = ""
+    decisions: list[str] = []
+    seen_ids: set[str] = set()
+    for turn in range(_MAX_COST_TURNS):
+        tool_choice = None
+        if loop and awaiting_checkpoint:
+            tool_choice = {"type": "tool", "name": "recall_memory"}
+        result = _minimax_complete(
+            url=url,
+            key=key,
+            model=model,
+            system=system,
+            messages=messages,
+            tools=tools,
+            tool_choice=tool_choice,
+        )
+        prompt_sum += int(result["prompt_tokens"] or 0)
+        completion_sum += int(result["completion_tokens"] or 0)
+        if turn == 0:
+            first_prompt = int(result["prompt_tokens"] or 0)
+        elif seen_ids and int(result["prompt_tokens"] or 0) > 0:
+            history_reread = True
+        call_row = {
+            "turn": turn,
+            "prompt_tokens": result["prompt_tokens"],
+            "completion_tokens": result["completion_tokens"],
+            "latency_ms": result["latency_ms"],
+            "error": result["error"],
+        }
+        calls.append(call_row)
+        if result["error"]:
+            error = result["error"]
+            break
+        body = result["body"]
+        uses = _tool_uses(body)
+        text = _text_answer(body)
+        if not uses:
+            answer = text
+            break
+        messages.append({"role": "assistant", "content": _content_blocks(body)})
+        tool_results: list[dict[str, Any]] = []
+        for use in uses:
+            name = str(use.get("name") or "")
+            args = use.get("input") if isinstance(use.get("input"), dict) else {}
+            output, stats = _execute_cost_tool(
+                name,
+                args,
+                staging=staging,
+                session_id=session_id,
+                loop=loop,
+                oneshot_done=oneshot_done,
+            )
+            if name == "recall_memory" and not str(args.get("checkpoint_id") or "").strip():
+                oneshot_done = True
+            recall_rounds += int(stats["recall_rounds"])
+            novel += int(stats["novel"])
+            duplicate += int(stats["duplicate"])
+            grep_attempts += int(stats["grep_attempts"])
+            if stats["decision"]:
+                decisions.append(str(stats["decision"]))
+            for mem_id in _card_ids(output):
+                seen_ids.add(mem_id)
+            if loop and _checkpoint_id(output) and "stop:" not in output:
+                awaiting_checkpoint = True
+            if "stop:" in output or str(args.get("decision") or "") in {
+                "satisfied",
+                "original_source",
+                "exhausted",
+            }:
+                awaiting_checkpoint = False
+            tool_results.append(
+                {
+                    "type": "tool_result",
+                    "tool_use_id": use.get("id"),
+                    "content": output,
+                }
+            )
+        messages.append({"role": "user", "content": tool_results})
+        if text and not awaiting_checkpoint and not loop:
+            answer = text
+            break
+    else:
+        error = error or "turn budget exhausted"
+    latency_ms = int((time.perf_counter() - started) * 1000)
+    return {
+        "latency_ms": latency_ms,
+        "prompt_tokens": prompt_sum,
+        "completion_tokens": completion_sum,
+        "total_tokens": prompt_sum + completion_sum,
+        "llm_calls": len(calls),
+        "recall_rounds": recall_rounds,
+        "novel_cards": novel,
+        "duplicate_cards": duplicate,
+        "history_reread": history_reread,
+        "grep_attempts": grep_attempts,
+        "decisions": decisions,
+        "answer": answer[:400],
+        "error": error,
+        "calls": calls,
+        "seen_ids": sorted(seen_ids),
+    }
+
+
+def _median(values: list[float]) -> float:
+    return float(statistics.median(values)) if values else 0.0
+
+
+def _print_cost_table(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Print per-case and median MiniMax baseline vs loop numbers for the cost gate."""
+    by_label: dict[str, dict[str, dict[str, Any]]] = defaultdict(dict)
+    for row in rows:
+        by_label[row["label"]][row["mode"]] = row
+    print("--- MiniMax-CN cost run ---")
+    print(
+        f"{'case':20} {'mode':10} {'lat_ms':>8} {'prompt':>8} {'compl':>8} "
+        f"{'total':>8} {'llm':>4} {'rnd':>4} {'nov':>4} {'dup':>4} {'grep':>4} reread"
+    )
+    baseline_lat: list[float] = []
+    loop_lat: list[float] = []
+    baseline_tok: list[float] = []
+    loop_tok: list[float] = []
+    for label in [case["label"] for case in COST_CASES]:
+        pair = by_label.get(label) or {}
+        for mode in ("baseline", "loop"):
+            row = pair.get(mode) or {}
+            print(
+                f"{label:20} {mode:10} {int(row.get('latency_ms') or 0):8d} "
+                f"{int(row.get('prompt_tokens') or 0):8d} "
+                f"{int(row.get('completion_tokens') or 0):8d} "
+                f"{int(row.get('total_tokens') or 0):8d} "
+                f"{int(row.get('llm_calls') or 0):4d} "
+                f"{int(row.get('recall_rounds') or 0):4d} "
+                f"{int(row.get('novel_cards') or 0):4d} "
+                f"{int(row.get('duplicate_cards') or 0):4d} "
+                f"{int(row.get('grep_attempts') or 0):4d} "
+                f"{bool(row.get('history_reread'))}"
+            )
+        if pair.get("baseline") and pair.get("loop"):
+            baseline_lat.append(float(pair["baseline"]["latency_ms"]))
+            loop_lat.append(float(pair["loop"]["latency_ms"]))
+            baseline_tok.append(float(pair["baseline"]["total_tokens"]))
+            loop_tok.append(float(pair["loop"]["total_tokens"]))
+    med = {
+        "baseline_latency_ms": _median(baseline_lat),
+        "loop_latency_ms": _median(loop_lat),
+        "baseline_tokens": _median(baseline_tok),
+        "loop_tokens": _median(loop_tok),
+    }
+    lat_ratio = (
+        med["loop_latency_ms"] / med["baseline_latency_ms"]
+        if med["baseline_latency_ms"]
+        else 0.0
+    )
+    tok_ratio = (
+        med["loop_tokens"] / med["baseline_tokens"] if med["baseline_tokens"] else 0.0
+    )
+    gate_fail = lat_ratio > _COST_GATE or tok_ratio > _COST_GATE
+    med["latency_ratio"] = lat_ratio
+    med["token_ratio"] = tok_ratio
+    med["gate_fail"] = gate_fail
+    print(
+        f"median baseline latency_ms={med['baseline_latency_ms']:.0f} "
+        f"tokens={med['baseline_tokens']:.0f}"
+    )
+    print(
+        f"median loop latency_ms={med['loop_latency_ms']:.0f} "
+        f"tokens={med['loop_tokens']:.0f}"
+    )
+    print(f"latency_ratio={lat_ratio:.2f} token_ratio={tok_ratio:.2f} gate_fail={gate_fail}")
+    return med
+
+
+def _run_minimax_cost(
+    *,
+    staging: Path,
+    bands: str,
+    insufficient: dict[str, str],
+    system: str,
+    recall_schema: dict[str, Any],
+    out: Path | None,
+    notes: list[dict[str, Any]],
+) -> int:
+    """Run each acceptance question as MiniMax one-shot baseline and checkpoint loop."""
+    url = _minimax_messages_url()
+    key = _load_minimax_key()
+    model = _minimax_chat_model()
+    tools = _anthropic_tools(recall_schema)
+    rows: list[dict[str, Any]] = []
+    for case in COST_CASES:
+        if case.get("bands") == "insufficient":
+            text = insufficient[case["insufficient_from"]]
+            if case["label"] == "overlap_ab_abcd":
+                text, _dropped = without_deciding_lines(
+                    bands, "landing on Domir Borres"
+                )
+                text, _dropped = without_deciding_lines(
+                    text, "message to Oscar's father stating the no-phone rule"
+                )
+        else:
+            text = bands
+        for mode, loop in (("baseline", False), ("loop", True)):
+            session_id = f"cost-{case['label']}-{mode}"
+            prompt = system if loop else _baseline_system(system)
+            result = run_cost_conversation(
+                url=url,
+                key=key,
+                model=model,
+                system=prompt,
+                bands=text,
+                tools=tools,
+                query=case["query"],
+                staging=staging,
+                loop=loop,
+                session_id=session_id,
+            )
+            row = {"label": case["label"], "kind": case["kind"], "mode": mode, **result}
+            rows.append(row)
+            print(
+                f"{case['label']:20} {mode:10} lat={result['latency_ms']} "
+                f"tok={result['total_tokens']} rounds={result['recall_rounds']} "
+                f"grep={result['grep_attempts']} err={result['error'][:80]}",
+                flush=True,
+            )
+    medians = _print_cost_table(rows)
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    path = out or Path(f"/tmp/recall_minimax_cost_{stamp}.json")
+    payload = {
+        "provider": "minimax-cn",
+        "model": model,
+        "url_host": url.split("/")[2] if "://" in url else "",
+        "freeze_day": FREEZE_DAY.isoformat(),
+        "staging": str(staging),
+        "prepare": notes,
+        "medians": medians,
+        "rows": rows,
+    }
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"wrote {path}")
+    if medians.get("gate_fail"):
+        print(
+            "cost_gate: loop exceeded 2.0x MiniMax one-shot baseline; "
+            "tradeoff must be written down before release"
+        )
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -617,6 +1322,11 @@ def main() -> int:
         help="Render and check deciding lines, then exit without a model call",
     )
     parser.add_argument("--out", type=Path, default=None)
+    parser.add_argument(
+        "--first-choice",
+        action="store_true",
+        help="Run the older Inferway first-tool-choice grid instead of the MiniMax cost run",
+    )
     args = parser.parse_args()
     if os.environ.get("REAL_LLM_TEST") == "0" and not args.prepare_only:
         print("skipped=true")
@@ -628,11 +1338,22 @@ def main() -> int:
     if args.prepare_only:
         return 0
 
+    recall = next(row for row in tool_schemas if row["name"] == "recall_memory")
+    system = provider_mod._SYSTEM_PROMPT_BLOCK
+    if not args.first_choice:
+        return _run_minimax_cost(
+            staging=args.staging,
+            bands=bands,
+            insufficient=insufficient,
+            system=system,
+            recall_schema=recall,
+            out=args.out,
+            notes=notes,
+        )
+
     from openai import OpenAI
 
-    recall = next(row for row in tool_schemas if row["name"] == "recall_memory")
     menus = tool_menus(recall)
-    system = provider_mod._SYSTEM_PROMPT_BLOCK
     client = OpenAI(api_key=_load_key(), base_url=BASE_URL)
     jobs: list[dict[str, Any]] = []
     for menu, tools in menus.items():

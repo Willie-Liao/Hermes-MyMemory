@@ -75,6 +75,7 @@ def test_init_py_registers_slash_without_hooks():
     assert 'if hasattr(ctx, "register_hook"):' in text
     assert 'if hasattr(ctx, "register_middleware"):' in text
     assert 'ctx.register_middleware("tool_execution", substitute_daily_search_with_recall)' in text
+    assert 'ctx.register_middleware("llm_request"' in text
     assert "hasattr" in text
     assert "register_memory_provider" in text
     assert "substitute_daily_search_with_recall" in text
@@ -188,6 +189,8 @@ def test_system_prompt_band_c_weekday_ladder_not_whole_week():
     text = MyMemoryProvider().system_prompt_block()
     assert "Band " not in text and "daily YAML" not in text
     assert "fact and event cards" in text
+    assert "checkpoint" in text.lower()
+    assert "daily" in text.lower() and "weekly" in text.lower() and "monthly" in text.lower()
     assert "decisions, preferences, workflows, constraints, exceptions, and procedures" in text
     assert "Keyword lookup of daily memory cards is recall_memory" not in text
     assert "Do not call it merely to answer a factual question" not in text

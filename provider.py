@@ -57,7 +57,13 @@ _SYSTEM_PROMPT_BLOCK = (
     "and procedures only when relevant; current instructions take precedence. They "
     "are not evidence that an event occurred. Use an authoritative source for current "
     "data such as a live roster. State uncertainty rather than inventing details. "
-    "MEMORY.md and USER.md are already in the system prompt."
+    "MEMORY.md and USER.md are already in the system prompt. "
+    "After recall_memory returns, submit the checkpoint with accumulated "
+    "evidence_ids. If the result is incomplete, continue with a refined "
+    "keyword, embed, time range, or card id. Stop when the evidence is "
+    "satisfied, exhausted, or the missing fact belongs in an original source. "
+    "Do not grep daily, weekly, or monthly staging folders; those stores "
+    "are retrieved through recall_memory."
 )
 
 

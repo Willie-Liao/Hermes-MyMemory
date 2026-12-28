@@ -51,6 +51,7 @@ def test_install_drops_cursor_tree_and_dated_test_files(tmp_path: Path):
     plugin = home / "plugins" / "MyMemory"
     dated = plugin / "weekly" / "test_w38_sunday_evening_patch.py"
     dated_pyc = plugin / "weekly" / "__pycache__" / "test_w38_sunday_evening_patch.cpython-313.pyc"
+    retired_loop = plugin / "recall" / "test_recall_n_same_day_full_credit.py"
     calendar_test = plugin / "digest" / "test_2026-07-11_once.py"
     underscore_test = plugin / "digest" / "test_phase2_2026_08_15_once.py"
     underscore_pyc = underscore_test.with_suffix(".pyc")
@@ -70,7 +71,9 @@ def test_install_drops_cursor_tree_and_dated_test_files(tmp_path: Path):
     test_home = plugin / ".test-hermes-home" / "memories"
     test_home.mkdir(parents=True)
     (test_home / "staging.md").write_text("stale test home\n", encoding="utf-8")
-    calendar_test.parent.mkdir(parents=True)
+    retired_loop.parent.mkdir(parents=True, exist_ok=True)
+    retired_loop.write_text("raise SystemExit('retired same-day full credit')\n", encoding="utf-8")
+    calendar_test.parent.mkdir(parents=True, exist_ok=True)
     calendar_test.write_text("raise SystemExit('stale calendar harness')\n", encoding="utf-8")
     underscore_test.write_text("raise SystemExit('stale underscore-date harness')\n", encoding="utf-8")
     underscore_pyc.write_bytes(b"stale")
@@ -90,6 +93,7 @@ def test_install_drops_cursor_tree_and_dated_test_files(tmp_path: Path):
     assert not living_pyc.exists()
     assert not pytest_cache.exists()
     assert not test_home.exists()
+    assert not retired_loop.exists()
     assert not calendar_test.exists()
     assert not underscore_test.exists()
     assert not underscore_pyc.exists()

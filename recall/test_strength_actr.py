@@ -137,3 +137,37 @@ def test_partial_credit_does_not_refresh_last_recall():
     apply_recall(parsed, now=date(2026, 8, 1), credit=0.25)
     assert parsed["recall_n"] == 1.25
     assert parsed["last_recall_at"] == "2026-01-01"
+
+
+def test_same_day_direct_recall_credit_halves_then_resets_next_day():
+    """Repeat direct hits on one calendar day must not keep adding a full 1.0."""
+    parsed = {
+        "id": "mem-cool",
+        "type": "fact",
+        "importance": 3,
+        "first_seen": "2026-08-01",
+    }
+    apply_recall(parsed, now=date(2026, 8, 19))
+    assert parsed["recall_n"] == 1.0
+    apply_recall(parsed, now=date(2026, 8, 19))
+    assert parsed["recall_n"] == 1.5
+    apply_recall(parsed, now=date(2026, 8, 19))
+    assert parsed["recall_n"] == 1.75
+    assert parsed["last_recall_at"] == "2026-08-19"
+    apply_recall(parsed, now=date(2026, 8, 20))
+    assert parsed["recall_n"] == 2.75
+    assert parsed["last_recall_at"] == "2026-08-20"
+
+
+def test_neighbor_credit_does_not_consume_same_day_direct_cooldown():
+    """A shown neighbor is not a direct recall, so the next full hit stays 1.0."""
+    parsed = {
+        "id": "mem-neigh",
+        "type": "fact",
+        "importance": 3,
+        "first_seen": "2026-08-01",
+    }
+    apply_recall(parsed, now=date(2026, 8, 19), credit=0.25)
+    apply_recall(parsed, now=date(2026, 8, 19))
+    assert parsed["recall_n"] == 1.25
+    assert parsed["last_recall_at"] == "2026-08-19"

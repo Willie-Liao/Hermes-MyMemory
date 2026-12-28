@@ -1095,6 +1095,8 @@ def test_recall_tool_description_says_when_and_matches_headers():
     assert "expand_memory" not in desc
     assert "related cards expand up to depth 2" not in desc
     assert "full bodies" in desc
+    assert "read_file" not in desc
+    assert "checkpoint" in desc.lower()
     assert "decisions, procedures, preferences" not in desc
     assert "not the week span" not in desc
     for field in ("time_from", "time_to"):
@@ -4124,7 +4126,7 @@ def test_overlapping_recalls_increment_recall_n_twice(tmp_path, monkeypatch):
         enqueue_stamp_job(job)
     drain_stamp_queue()
     parsed = BlockIndex(tmp_path).get(SEED).parsed
-    assert float(parsed["recall_n"]) == 2.0
+    assert float(parsed["recall_n"]) == 1.5
 
 
 def test_chat_keyword_returns_fact_and_event_only(tmp_path):
@@ -4307,4 +4309,306 @@ def test_load_cache_memo_invalidates_on_save(tmp_path, monkeypatch):
     assert reads["n"] == 2
     hits = embed_cache.search_cache([0.0, 1.0], k=1)
     assert hits and hits[0][0] == "mem-a"
+
+
+def _checkpoint_id(text: str) -> str:
+    """Read the episode checkpoint the next recall_memory assessment must echo."""
+    match = re.search(r"(?m)^checkpoint_id:\s*(\S+)", text or "")
+    assert match, text
+    return match.group(1)
+
+
+def _write_overlap_staging(root: Path) -> dict[str, str]:
+    """Four fact cards so round 1 can return AB and round 2 ABCD."""
+    daily = root / "daily"
+    daily.mkdir(parents=True)
+    (root / "weekly").mkdir()
+    (root / "monthly").mkdir()
+    ids = {
+        "A": "mem-2026-09-01-fact-aaaaaaaaaaaa",
+        "B": "mem-2026-09-02-fact-bbbbbbbbbbbb",
+        "C": "mem-2026-09-03-fact-cccccccccccc",
+        "D": "mem-2026-09-04-fact-dddddddddddd",
+    }
+    bodies = {
+        "A": "Factual: alphacard uniquebodyA.",
+        "B": "Factual: betacard uniquebodyB.",
+        "C": "Factual: gammacard uniquebodyC.",
+        "D": "Factual: deltacard uniquebodyD.",
+    }
+    tokens = {
+        "A": "pairabtoken allfourtoken",
+        "B": "pairabtoken allfourtoken",
+        "C": "paircdtoken allfourtoken",
+        "D": "paircdtoken allfourtoken",
+    }
+    entities = {"A": "AlphaCard", "B": "BetaCard", "C": "GammaCard", "D": "DeltaCard"}
+    days = {"A": "2026-09-01", "B": "2026-09-02", "C": "2026-09-03", "D": "2026-09-04"}
+    for key, mem_id in ids.items():
+        (daily / f"{days[key]}.md").write_text(
+            _block(
+                mem_id=mem_id,
+                type_="fact",
+                entity=entities[key],
+                body=f"{bodies[key]} {tokens[key]}",
+            ),
+            encoding="utf-8",
+        )
+    return ids
+
+
+def test_recall_schema_exposes_optional_checkpoint_fields():
+    """Checkpoint fields stay optional so the first recall_memory call remains query-only."""
+    schema = next(row for row in TOOL_SCHEMAS if row["name"] == "recall_memory")
+    props = schema["parameters"]["properties"]
+    assert schema["parameters"]["required"] == ["query"]
+    for field in (
+        "checkpoint_id",
+        "decision",
+        "reason",
+        "evidence_ids",
+        "missing",
+        "strategy",
+        "next_query",
+    ):
+        assert field in props
+        assert field not in schema["parameters"]["required"]
+
+
+def test_initial_recall_emits_checkpoint_and_full_bodies(staging):
+    """The first lookup still returns full cards and now names the episode checkpoint."""
+    text = handle_tool(
+        "recall_memory",
+        {"query": "semicolon"},
+        session_id="ckpt-a",
+        staging=staging,
+    )
+    assert SEED in text
+    assert "Beginning: semicolon digest bug returned" in text
+    assert _checkpoint_id(text)
+    assert "novel_ids:" in text or "evidence_ids:" in text
+
+
+def test_checkpoint_continue_appends_only_novel_card_bodies(tmp_path):
+    """AB then ABCD must not reprint A and B; C and D arrive as full bodies."""
+    ids = _write_overlap_staging(tmp_path)
+    first = handle_tool(
+        "recall_memory",
+        {"query": "pairabtoken"},
+        session_id="ckpt-ab",
+        staging=tmp_path,
+    )
+    assert ids["A"] in first and ids["B"] in first
+    assert ids["C"] not in first and ids["D"] not in first
+    assert "uniquebodyA" in first and "uniquebodyB" in first
+    ckpt = _checkpoint_id(first)
+    second = handle_tool(
+        "recall_memory",
+        {
+            "query": "pairabtoken",
+            "checkpoint_id": ckpt,
+            "decision": "continue",
+            "reason": "Need the remaining overlap cards.",
+            "evidence_ids": [ids["A"], ids["B"]],
+            "missing": "C and D",
+            "strategy": "refined_keyword",
+            "next_query": "allfourtoken",
+        },
+        session_id="ckpt-ab",
+        staging=tmp_path,
+    )
+    assert "uniquebodyC" in second and "uniquebodyD" in second
+    assert "uniquebodyA" not in second
+    assert "uniquebodyB" not in second
+    assert ids["A"] in second and ids["B"] in second
+    assert ids["C"] in second and ids["D"] in second
+
+
+def test_repeated_checkpoint_result_stops_the_loop(tmp_path):
+    """A follow-up that returns the same cards must stop instead of looping."""
+    ids = _write_overlap_staging(tmp_path)
+    first = handle_tool(
+        "recall_memory",
+        {"query": "pairabtoken"},
+        session_id="ckpt-repeat",
+        staging=tmp_path,
+    )
+    ckpt = _checkpoint_id(first)
+    second = handle_tool(
+        "recall_memory",
+        {
+            "query": "pairabtoken",
+            "checkpoint_id": ckpt,
+            "decision": "continue",
+            "reason": "Trying the same keyword again.",
+            "evidence_ids": [ids["A"], ids["B"]],
+            "missing": "nothing new",
+            "strategy": "refined_keyword",
+            "next_query": "pairabtoken",
+        },
+        session_id="ckpt-repeat",
+        staging=tmp_path,
+    )
+    lowered = second.lower()
+    assert "stop" in lowered or "exhausted" in lowered or "same cards" in lowered
+    assert "uniquebodyA" not in second
+
+
+def test_satisfied_checkpoint_does_not_retrieve_or_stamp(staging, monkeypatch):
+    """A satisfied assessment is not a new recall and must not bump strength."""
+    monkeypatch.setenv("RECALL_PERSIST_IN_TEST", "1")
+    first = handle_tool(
+        "recall_memory",
+        {"query": SEED},
+        session_id="ckpt-sat",
+        staging=staging,
+    )
+    _drain_stamps()
+    before = float(BlockIndex(staging).get(SEED).parsed.get("recall_n") or 0)
+    ckpt = _checkpoint_id(first)
+    done = handle_tool(
+        "recall_memory",
+        {
+            "query": SEED,
+            "checkpoint_id": ckpt,
+            "decision": "satisfied",
+            "reason": "The opened card already answers the question.",
+            "evidence_ids": [SEED],
+        },
+        session_id="ckpt-sat",
+        staging=staging,
+    )
+    _drain_stamps()
+    after = float(BlockIndex(staging).get(SEED).parsed.get("recall_n") or 0)
+    assert after == before
+    assert "satisfied" in done.lower()
+    assert "Beginning: semicolon digest bug returned" not in done
+
+
+def test_original_source_and_exhausted_exit_without_followup(staging):
+    """Terminal original_source and exhausted decisions leave memory search."""
+    first = handle_tool(
+        "recall_memory",
+        {"query": "semicolon"},
+        session_id="ckpt-exit",
+        staging=staging,
+    )
+    ckpt = _checkpoint_id(first)
+    source = handle_tool(
+        "recall_memory",
+        {
+            "query": "semicolon",
+            "checkpoint_id": ckpt,
+            "decision": "original_source",
+            "reason": "The missing wording is in the anecdote file.",
+            "evidence_ids": [SEED],
+            "missing": "verbatim chat line",
+            "strategy": "original_source",
+        },
+        session_id="ckpt-exit",
+        staging=staging,
+    )
+    assert "original_source" in source
+    first_b = handle_tool(
+        "recall_memory",
+        {"query": "semicolon"},
+        session_id="ckpt-exh",
+        staging=staging,
+    )
+    exhausted = handle_tool(
+        "recall_memory",
+        {
+            "query": "semicolon",
+            "checkpoint_id": _checkpoint_id(first_b),
+            "decision": "exhausted",
+            "reason": "No remaining retrieval strategy.",
+            "evidence_ids": [SEED],
+        },
+        session_id="ckpt-exh",
+        staging=staging,
+    )
+    assert "exhausted" in exhausted.lower()
+
+
+def test_stale_checkpoint_and_unknown_evidence_are_rejected(staging):
+    """A foreign checkpoint or invented card id must not route another lookup."""
+    first = handle_tool(
+        "recall_memory",
+        {"query": "semicolon"},
+        session_id="ckpt-stale",
+        staging=staging,
+    )
+    stale = handle_tool(
+        "recall_memory",
+        {
+            "query": "semicolon",
+            "checkpoint_id": "ckpt-does-not-exist",
+            "decision": "continue",
+            "reason": "stale",
+            "evidence_ids": [SEED],
+            "strategy": "embed",
+            "next_query": "semicolon digest",
+        },
+        session_id="ckpt-stale",
+        staging=staging,
+    )
+    assert "stale" in stale.lower() or "unknown checkpoint" in stale.lower()
+    bad = handle_tool(
+        "recall_memory",
+        {
+            "query": "semicolon",
+            "checkpoint_id": _checkpoint_id(first),
+            "decision": "continue",
+            "reason": "cites a card that was never returned",
+            "evidence_ids": ["mem-2026-01-01-fact-ffffffffffff"],
+            "strategy": "embed",
+            "next_query": "semicolon digest",
+        },
+        session_id="ckpt-stale",
+        staging=staging,
+    )
+    assert "evidence" in bad.lower()
+
+
+def test_weekly_and_monthly_keyword_search_substitutes_recall_memory(monkeypatch):
+    """Weekly and monthly staging folders are managed stores, same as daily."""
+    from recall import tools as recall_tools
+
+    calls = []
+    recalled = []
+
+    def fake_handle(self, tool_name, args, **kwargs):
+        recalled.append((tool_name, dict(args)))
+        return "## Memory / locate  channel=lexical\nok"
+
+    _patch_recall_handle(monkeypatch, fake_handle)
+    weekly = recall_tools.substitute_daily_search_with_recall(
+        tool_name="search_files",
+        args={
+            "pattern": "还餐具",
+            "path": "/root/.hermes/memories/staging/weekly",
+            "target": "content",
+        },
+        session_id="chat-w",
+        next_call=_daily_search_next_call(calls),
+    )
+    monthly = recall_tools.substitute_daily_search_with_recall(
+        tool_name="terminal",
+        args={"command": 'rg "无故缺席" /root/.hermes/memories/staging/monthly'},
+        session_id="chat-m",
+        next_call=_daily_search_next_call(calls),
+    )
+    assert calls == []
+    assert recalled == [
+        ("recall_memory", {"query": "还餐具"}),
+        ("recall_memory", {"query": "无故缺席"}),
+    ]
+    assert "GREP_RAN" not in weekly
+    assert "GREP_RAN" not in monthly
+    ordinary = recall_tools.substitute_daily_search_with_recall(
+        tool_name="search_files",
+        args={"pattern": "TODO", "path": "/root/Me"},
+        next_call=_daily_search_next_call(calls),
+    )
+    assert ordinary == "GREP_RAN"
 

@@ -32,7 +32,14 @@ THETA_INJECT = 1.0
 THETA_ARCHIVE = 0.5
 ARCHIVE_AGE_DAYS = 180
 
-OPTIONAL_FIELDS = ("strength", "recall_n", "last_recall_at", "first_seen")
+OPTIONAL_FIELDS = (
+    "strength",
+    "recall_n",
+    "last_recall_at",
+    "first_seen",
+    "last_direct_recall_at",
+    "direct_recall_day_n",
+)
 _MONTH_KEY_ID = re.compile(
     r"^mem-(\d{4}-\d{2})-key-(decision|procedure)-[0-9a-f]+$"
 )
@@ -143,6 +150,23 @@ def neighbor_credits(
     return {k: c * scale for k, c in raw}
 
 
+def _same_day_direct_credit(parsed: Mapping[str, Any], today: date) -> float:
+    """Halve each later direct hit on the same local day so loops cannot farm strength.
+
+    Neighbor credit must not use this path: a shown card is not a retrieval the
+    user asked for, and last_recall_at alone cannot tell those two events apart.
+    """
+    last_direct = _as_date(parsed.get("last_direct_recall_at"), None)
+    day_n = int(parsed.get("direct_recall_day_n") or 0)
+    if last_direct != today:
+        last_recall = _as_date(parsed.get("last_recall_at"), None)
+        if last_direct is None and last_recall == today:
+            day_n = max(day_n, 1)
+        else:
+            day_n = 0
+    return 0.5 ** day_n
+
+
 def apply_recall(
     parsed: dict[str, Any],
     *,
@@ -154,14 +178,28 @@ def apply_recall(
 
     Treating a sidebar mention as a recall today would reset decay for a card
     the user did not ask for. credit below 1 only raises recall_n.
+    Direct hits on the same calendar day add 1.0, then 0.5, 0.25, ...
     """
     today = now or date.today()
     added = float(credit)
+    direct = added >= 1.0
+    if direct:
+        added = _same_day_direct_credit(parsed, today)
+        last_direct = _as_date(parsed.get("last_direct_recall_at"), None)
+        day_n = int(parsed.get("direct_recall_day_n") or 0)
+        if last_direct != today:
+            last_recall = _as_date(parsed.get("last_recall_at"), None)
+            if last_direct is None and last_recall == today:
+                day_n = max(day_n, 1)
+            else:
+                day_n = 0
+        parsed["direct_recall_day_n"] = day_n + 1
+        parsed["last_direct_recall_at"] = today.isoformat()
     n = float(parsed.get("recall_n") or 0) + added
     first = parsed.get("first_seen") or parsed.get("valid_from") or today.isoformat()
     parsed["recall_n"] = n
     parsed["first_seen"] = str(first)[:10]
-    if added >= 1.0:
+    if direct:
         parsed["last_recall_at"] = today.isoformat()
     imp = int(parsed.get("importance") or 3)
     parsed["strength"] = round(

@@ -2645,7 +2645,9 @@ RECALL_TRIGGER = (
     "general word. A user message with the same meaning as 提醒 or 家长 is also a "
     "general word. If the latest user message does not yield a distinctive query, "
     "ask the user to confirm what to look up before calling recall_memory. A "
-    "printed mem- id opens that card."
+    "printed mem- id opens that card. After each recall_memory result, fill "
+    "the checkpoint on that same tool before answering. Daily, weekly, and "
+    "monthly staging folders are retrieved through recall_memory."
 )
 
 _TIME_ARG_HINT = (
@@ -2675,10 +2677,12 @@ TOOL_SCHEMAS = [
             "still general or unclear, ask the user again and wait; do not call "
             "with a guessed vague query. This tool returns matching fact and "
             "event cards with full bodies and each card's session_search pins. A "
-            "printed mem- id opens that card. Open a known card path with "
-            "read_file when the original source needs inspection. For exact past "
-            "chat wording call session_search with those arguments instead of a "
-            "fresh query."
+            "printed mem- id opens that card. After each result, submit a "
+            "checkpoint on this same tool: checkpoint_id, decision "
+            "(continue, satisfied, original_source, exhausted), reason, "
+            "evidence_ids, missing, and strategy. continue runs one follow-up "
+            "retrieval. For exact past chat wording call session_search with "
+            "those arguments instead of a fresh query."
         ),
         "parameters": {
             "type": "object",
@@ -2732,6 +2736,56 @@ TOOL_SCHEMAS = [
                         "Optional ISO date or datetime. Set together with time_from: "
                         + _TIME_ARG_HINT
                     ),
+                },
+                "checkpoint_id": {
+                    "type": "string",
+                    "description": (
+                        "Optional. Echo the checkpoint_id printed by the previous "
+                        "recall_memory result in this episode."
+                    ),
+                },
+                "decision": {
+                    "type": "string",
+                    "description": (
+                        "Optional. continue to retrieve again, or a terminal "
+                        "satisfied, original_source, or exhausted."
+                    ),
+                },
+                "reason": {
+                    "type": "string",
+                    "description": "Optional compact justification for the checkpoint decision.",
+                },
+                "evidence_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional card ids from this episode that support the decision.",
+                },
+                "missing": {
+                    "type": "string",
+                    "description": "Optional remaining gap after the accumulated evidence.",
+                },
+                "strategy": {
+                    "type": "string",
+                    "description": (
+                        "Optional next retrieval: refined_keyword, embed, "
+                        "time_range, card_id, or original_source."
+                    ),
+                },
+                "next_query": {
+                    "type": "string",
+                    "description": "Optional refined query, embed query, or card id for the follow-up.",
+                },
+                "next_time_from": {
+                    "type": "string",
+                    "description": "Optional follow-up time_from when strategy is time_range.",
+                },
+                "next_time_to": {
+                    "type": "string",
+                    "description": "Optional follow-up time_to when strategy is time_range.",
+                },
+                "target_id": {
+                    "type": "string",
+                    "description": "Optional mem- id when strategy is card_id.",
                 },
             },
             "required": ["query"],
@@ -3154,6 +3208,274 @@ def post_tool_call(
     return None
 
 
+_EPISODE_LOCK = threading.RLock()
+_EPISODES: dict[str, dict[str, Any]] = {}
+_AWAITING_CHECKPOINT: dict[str, str] = {}
+_MAX_RECALL_ROUNDS = 4
+_TERMINAL_DECISIONS = frozenset({"satisfied", "original_source", "exhausted"})
+_STRATEGY_ALIASES = {
+    "refined_keyword": "refined_keyword",
+    "refined keyword": "refined_keyword",
+    "keyword": "refined_keyword",
+    "embed": "embed",
+    "embedding": "embed",
+    "time_range": "time_range",
+    "time range": "time_range",
+    "time": "time_range",
+    "card_id": "card_id",
+    "card id": "card_id",
+    "id": "card_id",
+    "original_source": "original_source",
+    "original source": "original_source",
+}
+
+
+def _episode_key(session_id: str) -> str:
+    """Keep one ledger per chat so two sessions cannot reuse each other's checkpoint."""
+    return str(session_id or "").strip() or "_"
+
+
+def _split_recall_blocks(text: str) -> tuple[str, list[str]]:
+    """Separate the recall header from printed card blocks for novel-vs-seen formatting."""
+    parts = re.split(r"(?=^## Memory / block )", text or "", flags=re.M)
+    header = parts[0] if parts else ""
+    return header, [part for part in parts[1:] if part.strip()]
+
+
+def _block_card_id(block: str) -> str:
+    match = re.search(r"(?m)^id: (\S+)", block or "")
+    return match.group(1) if match else ""
+
+
+def _compact_seen_block(block: str, *, round_n: int, channel: str) -> str:
+    """Keep the id line so later citations still resolve, without reprinting the body."""
+    mem_id = _block_card_id(block)
+    file_match = re.search(r"file=(\S+)", block.partition("\n")[0])
+    file_bit = f"  file={file_match.group(1)}" if file_match else ""
+    return (
+        f"## Memory / block  channel=seen{file_bit}\n"
+        f"id: {mem_id}\n"
+        f"seen_round: {round_n}\n"
+        f"seen_channel: {channel}\n"
+    )
+
+
+def _format_episode_result(
+    episode: Mapping[str, Any], raw: str, *, hide_seen_bodies: bool = False
+) -> str:
+    """Print novel bodies in full and only compact references for cards already in the ledger."""
+    header, blocks = _split_recall_blocks(raw)
+    seen_meta: dict[str, Mapping[str, Any]] = episode.get("cards") or {}
+    round_n = int(episode.get("round") or 1)
+    lines = [header.rstrip("\n")] if header.strip() else []
+    novel: list[str] = []
+    for block in blocks:
+        mem_id = _block_card_id(block)
+        prior = seen_meta.get(mem_id) if mem_id else None
+        seen_before = bool(prior) and (
+            int(prior.get("round") or 0) < round_n
+            or (hide_seen_bodies and int(prior.get("round") or 0) <= round_n)
+        )
+        if seen_before:
+            lines.append(
+                _compact_seen_block(
+                    block,
+                    round_n=int(prior.get("round") or 1),
+                    channel=str(prior.get("channel") or "unknown"),
+                ).rstrip("\n")
+            )
+            continue
+        lines.append(block.rstrip("\n"))
+        if mem_id:
+            novel.append(mem_id)
+    evidence = list(seen_meta)
+    lines.append(f"checkpoint_id: {episode['checkpoint_id']}")
+    lines.append(f"round: {round_n}")
+    lines.append("evidence_ids: " + (", ".join(evidence) if evidence else ""))
+    lines.append("novel_ids: " + (", ".join(novel) if novel else ""))
+    lines.append(
+        "Submit recall_memory with this checkpoint_id, decision, reason, "
+        "evidence_ids, missing, and strategy before answering."
+    )
+    return "\n".join(lines) + "\n"
+
+
+def _record_episode_cards(episode: dict[str, Any], raw: str, channel: str) -> list[str]:
+    """Append unseen card ids so a later round can suppress their full bodies."""
+    cards: dict[str, dict[str, Any]] = episode.setdefault("cards", {})
+    novel: list[str] = []
+    round_n = int(episode.get("round") or 1)
+    for mem_id in _result_row_ids(raw):
+        if mem_id in cards:
+            continue
+        cards[mem_id] = {"round": round_n, "channel": channel}
+        novel.append(mem_id)
+    episode["fingerprint"] = tuple(sorted(_result_row_ids(raw)))
+    return novel
+
+
+def _open_episode(
+    *,
+    session_id: str,
+    query: str,
+    raw: str,
+    channel: str,
+) -> str:
+    """Start a ledger after the first lookup so the next call can assess accumulated evidence."""
+    key = _episode_key(session_id)
+    checkpoint_id = "ckpt-" + uuid.uuid4().hex[:12]
+    episode = {
+        "checkpoint_id": checkpoint_id,
+        "session_id": key,
+        "query": query,
+        "round": 1,
+        "cards": {},
+        "strategies": [],
+        "fingerprint": tuple(),
+        "open": True,
+    }
+    _record_episode_cards(episode, raw, channel)
+    with _EPISODE_LOCK:
+        _EPISODES[key] = episode
+        _AWAITING_CHECKPOINT[key] = checkpoint_id
+    return _format_episode_result(episode, raw)
+
+
+def _strategy_signature(args: Mapping[str, Any]) -> tuple[str, str, str, str, str]:
+    strategy = _STRATEGY_ALIASES.get(str(args.get("strategy") or "").strip().casefold(), "")
+    query = str(args.get("next_query") or args.get("target_id") or args.get("query") or "").strip()
+    return (
+        strategy,
+        query,
+        str(args.get("channel") or ""),
+        str(args.get("next_time_from") or args.get("time_from") or ""),
+        str(args.get("next_time_to") or args.get("time_to") or ""),
+    )
+
+
+def _close_episode(session_id: str, decision: str, reason: str) -> str:
+    key = _episode_key(session_id)
+    with _EPISODE_LOCK:
+        episode = _EPISODES.get(key) or {}
+        episode["open"] = False
+        _AWAITING_CHECKPOINT.pop(key, None)
+        evidence = list((episode.get("cards") or {}))
+        checkpoint_id = str(episode.get("checkpoint_id") or "")
+    lines = [
+        f"checkpoint_id: {checkpoint_id}",
+        f"decision: {decision}",
+        f"reason: {reason}".rstrip(),
+        "evidence_ids: " + (", ".join(evidence) if evidence else ""),
+        "stop: retrieval loop ended",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def _handle_checkpoint(
+    args: Mapping[str, Any],
+    *,
+    staging: Path | None,
+    session_id: str,
+    turn_id: str | None,
+) -> str:
+    """Validate the assessment and run at most one follow-up retrieval.
+
+    Semantic proof of the justification is out of scope; this only checks
+    ownership, freshness, cited ids, strategy change, and the round budget.
+    """
+    key = _episode_key(session_id)
+    checkpoint_id = str(args.get("checkpoint_id") or "").strip()
+    decision = str(args.get("decision") or "").strip().casefold()
+    with _EPISODE_LOCK:
+        episode = dict(_EPISODES.get(key) or {})
+    if not episode or not episode.get("open") or checkpoint_id != episode.get("checkpoint_id"):
+        return "unknown checkpoint: stale or missing checkpoint_id\n"
+    evidence = [str(x).strip() for x in (args.get("evidence_ids") or []) if str(x).strip()]
+    known = set(episode.get("cards") or {})
+    if any(item not in known for item in evidence):
+        return "invalid evidence: evidence_ids must cite cards already retrieved in this episode\n"
+    if decision in _TERMINAL_DECISIONS:
+        return _close_episode(session_id, decision, str(args.get("reason") or ""))
+    if decision != "continue":
+        return "invalid checkpoint: decision must be continue, satisfied, original_source, or exhausted\n"
+    if int(episode.get("round") or 1) >= _MAX_RECALL_ROUNDS:
+        return _close_episode(session_id, "exhausted", "retrieval round budget exhausted")
+    signature = _strategy_signature(args)
+    if not signature[0]:
+        return "invalid checkpoint: continue requires a retrieval strategy\n"
+    if signature in (episode.get("strategies") or []):
+        return _close_episode(session_id, "exhausted", "duplicate strategy already attempted")
+    follow_query = str(args.get("next_query") or args.get("query") or "")
+    follow_channel = None
+    follow_from = None
+    follow_to = None
+    if signature[0] == "embed":
+        follow_channel = "embed"
+    elif signature[0] == "time_range":
+        follow_from = str(args.get("next_time_from") or args.get("time_from") or "") or None
+        follow_to = str(args.get("next_time_to") or args.get("time_to") or "") or None
+    elif signature[0] == "card_id":
+        follow_query = str(args.get("target_id") or args.get("next_query") or follow_query)
+    elif signature[0] == "original_source":
+        return _close_episode(session_id, "original_source", str(args.get("reason") or ""))
+    raw = handle_tool(
+        "recall_memory",
+        {
+            "query": follow_query,
+            "k": args.get("k") or 20,
+            "channel": follow_channel,
+            "time_from": follow_from,
+            "time_to": follow_to,
+        },
+        staging=staging,
+        session_id=session_id,
+        turn_id=turn_id,
+        _episode_followup=True,
+    )
+    ids = tuple(sorted(_result_row_ids(raw)))
+    with _EPISODE_LOCK:
+        live = _EPISODES.get(key) or episode
+        live["strategies"] = list(live.get("strategies") or []) + [signature]
+        if ids and ids == tuple(live.get("fingerprint") or ()) and not any(
+            mid not in (live.get("cards") or {}) for mid in ids
+        ):
+            live["open"] = False
+            _AWAITING_CHECKPOINT.pop(key, None)
+            return (
+                _format_episode_result(live, raw, hide_seen_bodies=True)
+                + "stop: same cards returned\n"
+            )
+        live["round"] = int(live.get("round") or 1) + 1
+        channel_match = re.search(r"channel=(\w+)", raw.partition("\n")[0])
+        channel = channel_match[1] if channel_match else signature[0]
+        _record_episode_cards(live, raw, channel)
+        live["open"] = True
+        _EPISODES[key] = live
+        _AWAITING_CHECKPOINT[key] = str(live.get("checkpoint_id") or "")
+        formatted = _format_episode_result(live, raw)
+    return formatted
+
+
+def force_recall_checkpoint_request(**kwargs: Any) -> dict[str, Any] | None:
+    """Force the next chat completion onto recall_memory while a checkpoint is open.
+
+    Tencent GLM honored named tool_choice in the live probe; without this the
+    agent can answer or grep before submitting the assessment.
+    """
+    from worker_llm import in_worker_llm
+
+    if in_worker_llm():
+        return None
+    session_id = _episode_key(str(kwargs.get("session_id") or ""))
+    with _EPISODE_LOCK:
+        waiting = _AWAITING_CHECKPOINT.get(session_id)
+    if not waiting:
+        return None
+    request = dict(kwargs.get("request") or {})
+    request["tool_choice"] = {"type": "function", "function": {"name": "recall_memory"}}
+    return {"request": request, "source": "mymemory", "reason": "recall checkpoint"}
+
+
 def handle_tool(
     name: str,
     args: Mapping[str, Any] | None = None,
@@ -3161,11 +3483,13 @@ def handle_tool(
     staging: Path | None = None,
     session_id: str = "",
     turn_id: str | None = None,
+    _episode_followup: bool = False,
 ) -> str:
     """Count each user-facing lookup once even when it triggers multiple internal searches.
 
     A leftover expand_memory chat call must fail so the model cannot skip recall
-    and PPR-walk from an id alone.
+    and PPR-walk from an id alone. Checkpoint assessments reuse this same tool
+    so the agent cannot skip the evidence ledger with a second public evaluator.
     """
     args = args or {}
     if name != "recall_memory":
@@ -3175,6 +3499,16 @@ def handle_tool(
              "mode": name, "outcome": "error", "reason": "lookup_failed",
              "selected": [], "expanded_ids": [], "stages_ms": {}}
     try:
+        from worker_llm import in_worker_llm
+
+        checkpoint_id = str(args.get("checkpoint_id") or "").strip()
+        decision = str(args.get("decision") or "").strip()
+        if (checkpoint_id or decision) and not _episode_followup and not in_worker_llm():
+            result = _handle_checkpoint(
+                args, staging=staging, session_id=session_id, turn_id=turn_id
+            )
+            trace.update(outcome="checkpoint", reason=decision or "checkpoint")
+            return result
         result = _recall_then_expand(
             str(args.get("query") or ""), k=int(args.get("k") or 20), staging=staging,
             time_from=str(args["time_from"]) if args.get("time_from") else None,
@@ -3184,10 +3518,17 @@ def handle_tool(
         )
         hit = any(c != "miss" for c in trace.get("channels", []))
         trace.update(outcome="hit" if hit else "miss", reason="results" if hit else "no_match")
-        from worker_llm import in_worker_llm
-
         if not in_worker_llm():
             _remember_source_span(session_id, result)
+            if not _episode_followup:
+                channel_match = re.search(r"channel=(\w+)", result.partition("\n")[0])
+                channel = channel_match[1] if channel_match else "unknown"
+                result = _open_episode(
+                    session_id=session_id,
+                    query=str(args.get("query") or ""),
+                    raw=result,
+                    channel=channel,
+                )
         return result
     finally:
         try:
@@ -3204,7 +3545,7 @@ def handle_tool(
 
 
 _DAILY_CARD_PATH_RE = re.compile(
-    r"memories[/\\]+staging[/\\]+daily(?:[/\\]|$|\*|\.md\b)",
+    r"memories[/\\]+staging[/\\]+(?:daily|weekly|monthly)(?:[/\\]|$|\*|\.md\b)",
     re.IGNORECASE,
 )
 _GREP_BINARIES = frozenset({"grep", "egrep", "fgrep", "rg", "ag"})
@@ -3218,13 +3559,13 @@ _GREP_VALUE_FLAGS = frozenset({
     "--pre", "--pre-glob", "--encoding", "--colors",
 })
 _DAILY_SEARCH_TEACH = (
-    "Daily-card keyword search is served by recall_memory. "
+    "Daily, weekly, and monthly card keyword search is served by recall_memory. "
     "Call recall_memory(query=...) with the distinctive phrase you were looking for."
 )
 
 
 def _points_at_daily_cards(text: str) -> bool:
-    """True when a path or glob names the dated daily card folder.
+    """True when a path or glob names a managed daily, weekly, or monthly store.
 
     Matching a looser 'daily' substring would intercept ordinary project greps.
     """
@@ -3303,7 +3644,7 @@ def _grep_pattern_from_tokens(tokens: Sequence[str]) -> str | None:
 
 
 def _is_daily_keyword_search(tool_name: str, args: Mapping[str, Any] | None) -> bool:
-    """True only for content keyword search of daily cards.
+    """True only for content keyword search of daily, weekly, or monthly cards.
 
     read_file, filename listing, and ordinary terminal commands stay on the
     original tool so source inspection still works.
@@ -3416,7 +3757,7 @@ def substitute_daily_search_with_recall(**kwargs: Any) -> Any:
     except Exception as exc:
         return f"recall_memory failed for daily-card search: {exc}"
     prefix = (
-        f"This daily-card search for {query} was served by recall_memory."
+        f"This managed-memory search for {query} was served by recall_memory."
     )
     if cards:
         return f"{prefix}\n{cards}"
