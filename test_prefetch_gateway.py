@@ -115,7 +115,9 @@ def test_prefetch_stamps_each_guidance_id_once_per_session(tmp_path, monkeypatch
     host.sync_turn("send the file", "again", session_id="sess-2")
     drain_stamp_queue()
     text = daily.joinpath("2026-08-09.md").read_text(encoding="utf-8")
-    assert "recall_n: 2" in text
+    # Same-day second session is a direct hit, so cooldown credits 0.5 rather than another 1.0.
+    assert "recall_n: 1.5" in text
+    assert "direct_recall_day_n: 2" in text
 
     def boom(*_a, **_k):
         raise ValueError("sensitive message")
