@@ -3469,6 +3469,9 @@ def force_recall_checkpoint_request(**kwargs: Any) -> dict[str, Any] | None:
     Named tool_choice did not stop MiniMax-CN from calling terminal or grep.
     read_file must stay callable so a spillover path can be recovered before
     the checkpoint is submitted. Worker LLM requests stay untouched.
+    Middleware runs after Hermes has already built the provider payload, so
+    Anthropic Messages (MiniMax-CN) must get ``{"type": "any"}``. The OpenAI
+    string ``required`` is HTTP 400 ``invalid params`` on that wire.
     """
     from worker_llm import in_worker_llm
 
@@ -3481,6 +3484,9 @@ def force_recall_checkpoint_request(**kwargs: Any) -> dict[str, Any] | None:
         return None
     request = dict(kwargs.get("request") or {})
     tools = request.get("tools")
+    anthropic_wire = str(kwargs.get("api_mode") or "").strip().lower() == "anthropic_messages"
+    if isinstance(request.get("tool_choice"), dict):
+        anthropic_wire = True
     if isinstance(tools, list):
         kept: list[Any] = []
         for row in tools:
@@ -3489,12 +3495,14 @@ def force_recall_checkpoint_request(**kwargs: Any) -> dict[str, Any] | None:
                 fn = row.get("function")
                 if isinstance(fn, dict):
                     name = str(fn.get("name") or "")
+                elif str(row.get("name") or ""):
+                    anthropic_wire = True
                 if not name:
                     name = str(row.get("name") or "")
             if name in {"recall_memory", "read_file"}:
                 kept.append(row)
         request["tools"] = kept
-    request["tool_choice"] = "required"
+    request["tool_choice"] = {"type": "any"} if anthropic_wire else "required"
     return {"request": request, "source": "mymemory", "reason": "recall checkpoint"}
 
 

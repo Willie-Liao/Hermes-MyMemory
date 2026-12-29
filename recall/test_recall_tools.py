@@ -4648,7 +4648,12 @@ def test_checkpoint_block_sits_under_recall_header(staging):
 
 
 def test_awaiting_checkpoint_request_keeps_only_recall_and_read_file(staging):
-    """While a checkpoint is open, MiniMax-CN must not see terminal or grep."""
+    """While a checkpoint is open, MiniMax-CN must not see terminal or grep.
+
+    OpenAI chat completions take the string ``required``. Anthropic Messages
+    (MiniMax-CN) rejects that string with HTTP 400, so the same middleware
+    must emit ``{"type": "any"}`` on that wire.
+    """
     from recall.tools import force_recall_checkpoint_request
 
     handle_tool(
@@ -4680,12 +4685,13 @@ def test_awaiting_checkpoint_request_keeps_only_recall_and_read_file(staging):
     ]
     rewritten_anth = force_recall_checkpoint_request(
         session_id="ckpt-tools",
+        api_mode="anthropic_messages",
         request={"tools": anthropic_tools, "messages": []},
     )
     assert rewritten_anth is not None
     anth_request = rewritten_anth["request"]
     assert _request_tool_names(anth_request["tools"]) == ["recall_memory", "read_file"]
-    assert anth_request["tool_choice"] == "required"
+    assert anth_request["tool_choice"] == {"type": "any"}
 
 
 def test_closed_checkpoint_request_does_not_shrink_tools(staging):
