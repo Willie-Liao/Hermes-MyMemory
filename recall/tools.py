@@ -3263,12 +3263,18 @@ def _compact_seen_block(block: str, *, round_n: int, channel: str) -> str:
 def _format_episode_result(
     episode: Mapping[str, Any], raw: str, *, hide_seen_bodies: bool = False
 ) -> str:
-    """Print novel bodies in full and only compact references for cards already in the ledger."""
+    """Keep checkpoint fields in the spillover preview by printing them under the header.
+
+    Hermes truncates a large tool result to about 1,500 characters. Tail placement
+    hid checkpoint_id and the assessment fields, so the agent reopened the episode.
+    Novel bodies stay in full and already-seen cards stay compact.
+    """
     header, blocks = _split_recall_blocks(raw)
     seen_meta: dict[str, Mapping[str, Any]] = episode.get("cards") or {}
     round_n = int(episode.get("round") or 1)
     lines = [header.rstrip("\n")] if header.strip() else []
     novel: list[str] = []
+    body_lines: list[str] = []
     for block in blocks:
         mem_id = _block_card_id(block)
         prior = seen_meta.get(mem_id) if mem_id else None
@@ -3277,7 +3283,7 @@ def _format_episode_result(
             or (hide_seen_bodies and int(prior.get("round") or 0) <= round_n)
         )
         if seen_before:
-            lines.append(
+            body_lines.append(
                 _compact_seen_block(
                     block,
                     round_n=int(prior.get("round") or 1),
@@ -3285,7 +3291,7 @@ def _format_episode_result(
                 ).rstrip("\n")
             )
             continue
-        lines.append(block.rstrip("\n"))
+        body_lines.append(block.rstrip("\n"))
         if mem_id:
             novel.append(mem_id)
     evidence = list(seen_meta)
@@ -3297,6 +3303,7 @@ def _format_episode_result(
         "Submit recall_memory with this checkpoint_id, decision, reason, "
         "evidence_ids, missing, and strategy before answering."
     )
+    lines.extend(body_lines)
     return "\n".join(lines) + "\n"
 
 
@@ -3457,10 +3464,11 @@ def _handle_checkpoint(
 
 
 def force_recall_checkpoint_request(**kwargs: Any) -> dict[str, Any] | None:
-    """Force the next chat completion onto recall_memory while a checkpoint is open.
+    """Keep the awaiting-checkpoint turn on recall_memory and read_file.
 
-    Tencent GLM honored named tool_choice in the live probe; without this the
-    agent can answer or grep before submitting the assessment.
+    Named tool_choice did not stop MiniMax-CN from calling terminal or grep.
+    read_file must stay callable so a spillover path can be recovered before
+    the checkpoint is submitted. Worker LLM requests stay untouched.
     """
     from worker_llm import in_worker_llm
 
@@ -3472,7 +3480,21 @@ def force_recall_checkpoint_request(**kwargs: Any) -> dict[str, Any] | None:
     if not waiting:
         return None
     request = dict(kwargs.get("request") or {})
-    request["tool_choice"] = {"type": "function", "function": {"name": "recall_memory"}}
+    tools = request.get("tools")
+    if isinstance(tools, list):
+        kept: list[Any] = []
+        for row in tools:
+            name = ""
+            if isinstance(row, dict):
+                fn = row.get("function")
+                if isinstance(fn, dict):
+                    name = str(fn.get("name") or "")
+                if not name:
+                    name = str(row.get("name") or "")
+            if name in {"recall_memory", "read_file"}:
+                kept.append(row)
+        request["tools"] = kept
+    request["tool_choice"] = "required"
     return {"request": request, "source": "mymemory", "reason": "recall checkpoint"}
 
 

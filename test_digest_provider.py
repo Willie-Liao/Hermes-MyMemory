@@ -190,6 +190,7 @@ def test_system_prompt_band_c_weekday_ladder_not_whole_week():
     assert "Band " not in text and "daily YAML" not in text
     assert "fact and event cards" in text
     assert "checkpoint" in text.lower()
+    assert "spillover" in text.lower() and "read_file" in text
     assert "daily" in text.lower() and "weekly" in text.lower() and "monthly" in text.lower()
     assert "decisions, preferences, workflows, constraints, exceptions, and procedures" in text
     assert "Keyword lookup of daily memory cards is recall_memory" not in text

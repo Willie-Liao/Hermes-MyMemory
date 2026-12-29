@@ -196,7 +196,8 @@ def test_handle_tool_remembers_source_span(tmp_path):
     text = handle_tool(
         "recall_memory", {"query": mem_id}, session_id="chat-a", staging=tmp_path
     )
-    assert text.splitlines()[0].startswith("## Memory / block  channel=id")
+    assert "## Memory / block  channel=id" in text
+    assert "checkpoint_id:" in text
     spans = recall_tools._SESSION_SPANS["chat-a"]
     assert spans == [
         {
@@ -4611,4 +4612,139 @@ def test_weekly_and_monthly_keyword_search_substitutes_recall_memory(monkeypatch
         next_call=_daily_search_next_call(calls),
     )
     assert ordinary == "GREP_RAN"
+
+
+def _request_tool_names(tools: list) -> list[str]:
+    """Read OpenAI function.name and Anthropic name rows from one tools list."""
+    names: list[str] = []
+    for row in tools or []:
+        if not isinstance(row, dict):
+            continue
+        fn = row.get("function")
+        if isinstance(fn, dict) and fn.get("name"):
+            names.append(str(fn["name"]))
+        elif row.get("name"):
+            names.append(str(row["name"]))
+    return names
+
+
+def test_checkpoint_block_sits_under_recall_header(staging):
+    """Spillover keeps a ~1500-char preview, so checkpoint fields must sit under the header."""
+    text = handle_tool(
+        "recall_memory",
+        {"query": "semicolon"},
+        session_id="ckpt-header",
+        staging=staging,
+    )
+    ckpt_at = text.find("checkpoint_id:")
+    body_at = text.find("## Memory / block ")
+    assert ckpt_at != -1, text
+    assert body_at != -1, text
+    assert ckpt_at < body_at, text
+    preview = text[:1500]
+    assert "checkpoint_id:" in preview
+    assert "evidence_ids:" in preview
+    assert "novel_ids:" in preview
+
+
+def test_awaiting_checkpoint_request_keeps_only_recall_and_read_file(staging):
+    """While a checkpoint is open, MiniMax-CN must not see terminal or grep."""
+    from recall.tools import force_recall_checkpoint_request
+
+    handle_tool(
+        "recall_memory",
+        {"query": "semicolon"},
+        session_id="ckpt-tools",
+        staging=staging,
+    )
+    openai_tools = [
+        {"type": "function", "function": {"name": "recall_memory"}},
+        {"type": "function", "function": {"name": "read_file"}},
+        {"type": "function", "function": {"name": "terminal"}},
+        {"type": "function", "function": {"name": "search_files"}},
+    ]
+    rewritten = force_recall_checkpoint_request(
+        session_id="ckpt-tools",
+        request={"tools": openai_tools, "messages": []},
+    )
+    assert rewritten is not None
+    request = rewritten["request"]
+    assert _request_tool_names(request["tools"]) == ["recall_memory", "read_file"]
+    assert request["tool_choice"] == "required"
+
+    anthropic_tools = [
+        {"name": "recall_memory", "description": "recall"},
+        {"name": "read_file", "description": "read"},
+        {"name": "terminal", "description": "shell"},
+        {"name": "search_files", "description": "grep"},
+    ]
+    rewritten_anth = force_recall_checkpoint_request(
+        session_id="ckpt-tools",
+        request={"tools": anthropic_tools, "messages": []},
+    )
+    assert rewritten_anth is not None
+    anth_request = rewritten_anth["request"]
+    assert _request_tool_names(anth_request["tools"]) == ["recall_memory", "read_file"]
+    assert anth_request["tool_choice"] == "required"
+
+
+def test_closed_checkpoint_request_does_not_shrink_tools(staging):
+    """A satisfied close must restore the original tool menu on the next request."""
+    from recall.tools import force_recall_checkpoint_request
+
+    first = handle_tool(
+        "recall_memory",
+        {"query": "semicolon"},
+        session_id="ckpt-closed",
+        staging=staging,
+    )
+    handle_tool(
+        "recall_memory",
+        {
+            "query": "semicolon",
+            "checkpoint_id": _checkpoint_id(first),
+            "decision": "satisfied",
+            "reason": "The opened card already answers the question.",
+            "evidence_ids": [SEED],
+        },
+        session_id="ckpt-closed",
+        staging=staging,
+    )
+    tools = [
+        {"type": "function", "function": {"name": "recall_memory"}},
+        {"type": "function", "function": {"name": "read_file"}},
+        {"type": "function", "function": {"name": "terminal"}},
+    ]
+    assert (
+        force_recall_checkpoint_request(
+            session_id="ckpt-closed",
+            request={"tools": tools, "messages": []},
+        )
+        is None
+    )
+
+
+def test_worker_llm_skips_checkpoint_tool_shrink(staging):
+    """Digest and weekly workers must keep their own tool menus during a chat checkpoint."""
+    from recall.tools import force_recall_checkpoint_request
+    from worker_llm import worker_llm_scope
+
+    handle_tool(
+        "recall_memory",
+        {"query": "semicolon"},
+        session_id="ckpt-worker",
+        staging=staging,
+    )
+    tools = [
+        {"type": "function", "function": {"name": "recall_memory"}},
+        {"type": "function", "function": {"name": "terminal"}},
+    ]
+    with worker_llm_scope():
+        assert (
+            force_recall_checkpoint_request(
+                session_id="ckpt-worker",
+                request={"tools": tools, "messages": []},
+            )
+            is None
+        )
 
