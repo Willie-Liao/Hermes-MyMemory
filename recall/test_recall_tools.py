@@ -197,7 +197,7 @@ def test_handle_tool_remembers_source_span(tmp_path):
         "recall_memory", {"query": mem_id}, session_id="chat-a", staging=tmp_path
     )
     assert "## Memory / block  channel=id" in text
-    assert "checkpoint_id:" in text
+    assert "decision: satisfied" in text
     spans = recall_tools._SESSION_SPANS["chat-a"]
     assert spans == [
         {
@@ -1097,7 +1097,7 @@ def test_recall_tool_description_says_when_and_matches_headers():
     assert "related cards expand up to depth 2" not in desc
     assert "full bodies" in desc
     assert "read_file" not in desc
-    assert "checkpoint" in desc.lower()
+    assert "assesses" in desc.lower()
     assert "decisions, procedures, preferences" not in desc
     assert "not the week span" not in desc
     for field in ("time_from", "time_to"):
@@ -4312,13 +4312,6 @@ def test_load_cache_memo_invalidates_on_save(tmp_path, monkeypatch):
     assert hits and hits[0][0] == "mem-a"
 
 
-def _checkpoint_id(text: str) -> str:
-    """Read the episode checkpoint the next recall_memory assessment must echo."""
-    match = re.search(r"(?m)^checkpoint_id:\s*(\S+)", text or "")
-    assert match, text
-    return match.group(1)
-
-
 def _write_overlap_staging(root: Path) -> dict[str, str]:
     """Four fact cards so round 1 can return AB and round 2 ABCD."""
     daily = root / "daily"
@@ -4358,8 +4351,8 @@ def _write_overlap_staging(root: Path) -> dict[str, str]:
     return ids
 
 
-def test_recall_schema_exposes_optional_checkpoint_fields():
-    """Checkpoint fields stay optional so the first recall_memory call remains query-only."""
+def test_recall_schema_is_query_only():
+    """The public recall_memory tool stays query-only because assessment now runs inside the call."""
     schema = next(row for row in TOOL_SCHEMAS if row["name"] == "recall_memory")
     props = schema["parameters"]["properties"]
     assert schema["parameters"]["required"] == ["query"]
@@ -4372,12 +4365,11 @@ def test_recall_schema_exposes_optional_checkpoint_fields():
         "strategy",
         "next_query",
     ):
-        assert field in props
-        assert field not in schema["parameters"]["required"]
+        assert field not in props
 
 
-def test_initial_recall_emits_checkpoint_and_full_bodies(staging):
-    """The first lookup still returns full cards and now names the episode checkpoint."""
+def test_initial_recall_emits_closed_decision_and_full_bodies(staging):
+    """One lookup still returns full cards and now closes with a terminal decision."""
     text = handle_tool(
         "recall_memory",
         {"query": "semicolon"},
@@ -4386,189 +4378,171 @@ def test_initial_recall_emits_checkpoint_and_full_bodies(staging):
     )
     assert SEED in text
     assert "Beginning: semicolon digest bug returned" in text
-    assert _checkpoint_id(text)
-    assert "novel_ids:" in text or "evidence_ids:" in text
+    assert "decision: satisfied" in text
+    assert "evidence_ids:" in text
 
 
-def test_checkpoint_continue_appends_only_novel_card_bodies(tmp_path):
-    """AB then ABCD must not reprint A and B; C and D arrive as full bodies."""
+def test_wrapped_continue_keeps_accumulated_card_bodies(tmp_path, monkeypatch):
+    """A continue inside one call must return A/B plus the novel C/D bodies."""
     ids = _write_overlap_staging(tmp_path)
-    first = handle_tool(
+    calls = {"n": 0}
+
+    def assessor(prompt, **options):
+        del prompt, options
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return {
+                "failed": False,
+                "tool_args": {
+                    "decision": "continue",
+                    "reason": "Need the remaining overlap cards.",
+                    "evidence_ids": [ids["A"], ids["B"]],
+                    "missing": "C and D",
+                    "strategy": "refined_keyword",
+                    "next_query": "allfourtoken",
+                },
+            }
+        return {
+            "failed": False,
+            "tool_args": {
+                "decision": "satisfied",
+                "reason": "All four overlap cards are now in the episode.",
+                "evidence_ids": [ids["A"], ids["B"], ids["C"], ids["D"]],
+            },
+        }
+
+    monkeypatch.setattr("worker_llm.run_worker_llm_oneshot", assessor)
+    text = handle_tool(
         "recall_memory",
         {"query": "pairabtoken"},
         session_id="ckpt-ab",
         staging=tmp_path,
     )
-    assert ids["A"] in first and ids["B"] in first
-    assert ids["C"] not in first and ids["D"] not in first
-    assert "uniquebodyA" in first and "uniquebodyB" in first
-    ckpt = _checkpoint_id(first)
-    second = handle_tool(
-        "recall_memory",
-        {
-            "query": "pairabtoken",
-            "checkpoint_id": ckpt,
-            "decision": "continue",
-            "reason": "Need the remaining overlap cards.",
-            "evidence_ids": [ids["A"], ids["B"]],
-            "missing": "C and D",
-            "strategy": "refined_keyword",
-            "next_query": "allfourtoken",
-        },
-        session_id="ckpt-ab",
-        staging=tmp_path,
-    )
-    assert "uniquebodyC" in second and "uniquebodyD" in second
-    assert "uniquebodyA" not in second
-    assert "uniquebodyB" not in second
-    assert ids["A"] in second and ids["B"] in second
-    assert ids["C"] in second and ids["D"] in second
+    assert "uniquebodyA" in text and "uniquebodyB" in text
+    assert "uniquebodyC" in text and "uniquebodyD" in text
+    assert ids["A"] in text and ids["B"] in text
+    assert ids["C"] in text and ids["D"] in text
+    assert "decision: satisfied" in text
 
 
-def test_repeated_checkpoint_result_stops_the_loop(tmp_path):
+def test_repeated_followup_cards_stop_the_wrapped_loop(tmp_path, monkeypatch):
     """A follow-up that returns the same cards must stop instead of looping."""
     ids = _write_overlap_staging(tmp_path)
-    first = handle_tool(
+
+    def assessor(prompt, **options):
+        del prompt, options
+        return {
+            "failed": False,
+            "tool_args": {
+                "decision": "continue",
+                "reason": "Trying the same keyword again.",
+                "evidence_ids": [ids["A"], ids["B"]],
+                "missing": "nothing new",
+                "strategy": "refined_keyword",
+                "next_query": "pairabtoken",
+            },
+        }
+
+    monkeypatch.setattr("worker_llm.run_worker_llm_oneshot", assessor)
+    text = handle_tool(
         "recall_memory",
         {"query": "pairabtoken"},
         session_id="ckpt-repeat",
         staging=tmp_path,
     )
-    ckpt = _checkpoint_id(first)
-    second = handle_tool(
-        "recall_memory",
-        {
-            "query": "pairabtoken",
-            "checkpoint_id": ckpt,
-            "decision": "continue",
-            "reason": "Trying the same keyword again.",
-            "evidence_ids": [ids["A"], ids["B"]],
-            "missing": "nothing new",
-            "strategy": "refined_keyword",
-            "next_query": "pairabtoken",
-        },
-        session_id="ckpt-repeat",
-        staging=tmp_path,
-    )
-    lowered = second.lower()
+    lowered = text.lower()
     assert "stop" in lowered or "exhausted" in lowered or "same cards" in lowered
-    assert "uniquebodyA" not in second
+    assert "uniquebodyA" in text
 
 
-def test_satisfied_checkpoint_does_not_retrieve_or_stamp(staging, monkeypatch):
-    """A satisfied assessment is not a new recall and must not bump strength."""
+def test_satisfied_wrap_stamps_once_and_returns_bodies(staging, monkeypatch):
+    """The wrapped lookup stamps the retrieved cards and still returns their bodies."""
     monkeypatch.setenv("RECALL_PERSIST_IN_TEST", "1")
-    first = handle_tool(
+    text = handle_tool(
         "recall_memory",
         {"query": SEED},
         session_id="ckpt-sat",
         staging=staging,
     )
     _drain_stamps()
-    before = float(BlockIndex(staging).get(SEED).parsed.get("recall_n") or 0)
-    ckpt = _checkpoint_id(first)
-    done = handle_tool(
-        "recall_memory",
-        {
-            "query": SEED,
-            "checkpoint_id": ckpt,
-            "decision": "satisfied",
-            "reason": "The opened card already answers the question.",
-            "evidence_ids": [SEED],
-        },
-        session_id="ckpt-sat",
-        staging=staging,
-    )
-    _drain_stamps()
     after = float(BlockIndex(staging).get(SEED).parsed.get("recall_n") or 0)
-    assert after == before
-    assert "satisfied" in done.lower()
-    assert "Beginning: semicolon digest bug returned" not in done
+    assert after > 0
+    assert "satisfied" in text.lower()
+    assert "Beginning: semicolon digest bug returned" in text
 
 
-def test_original_source_and_exhausted_exit_without_followup(staging):
+def test_original_source_and_exhausted_exit_without_followup(staging, monkeypatch):
     """Terminal original_source and exhausted decisions leave memory search."""
-    first = handle_tool(
-        "recall_memory",
-        {"query": "semicolon"},
-        session_id="ckpt-exit",
-        staging=staging,
-    )
-    ckpt = _checkpoint_id(first)
+
+    def source_assessor(prompt, **options):
+        del prompt, options
+        return {
+            "failed": False,
+            "tool_args": {
+                "decision": "original_source",
+                "reason": "The missing wording is in the anecdote file.",
+                "evidence_ids": [SEED],
+                "missing": "verbatim chat line",
+                "strategy": "original_source",
+            },
+        }
+
+    monkeypatch.setattr("worker_llm.run_worker_llm_oneshot", source_assessor)
     source = handle_tool(
         "recall_memory",
-        {
-            "query": "semicolon",
-            "checkpoint_id": ckpt,
-            "decision": "original_source",
-            "reason": "The missing wording is in the anecdote file.",
-            "evidence_ids": [SEED],
-            "missing": "verbatim chat line",
-            "strategy": "original_source",
-        },
+        {"query": "semicolon"},
         session_id="ckpt-exit",
         staging=staging,
     )
     assert "original_source" in source
-    first_b = handle_tool(
-        "recall_memory",
-        {"query": "semicolon"},
-        session_id="ckpt-exh",
-        staging=staging,
-    )
+    assert "session_search" in source
+
+    def exhausted_assessor(prompt, **options):
+        del prompt, options
+        return {
+            "failed": False,
+            "tool_args": {
+                "decision": "exhausted",
+                "reason": "No remaining retrieval strategy.",
+                "evidence_ids": [SEED],
+            },
+        }
+
+    monkeypatch.setattr("worker_llm.run_worker_llm_oneshot", exhausted_assessor)
     exhausted = handle_tool(
         "recall_memory",
-        {
-            "query": "semicolon",
-            "checkpoint_id": _checkpoint_id(first_b),
-            "decision": "exhausted",
-            "reason": "No remaining retrieval strategy.",
-            "evidence_ids": [SEED],
-        },
+        {"query": "semicolon"},
         session_id="ckpt-exh",
         staging=staging,
     )
     assert "exhausted" in exhausted.lower()
 
 
-def test_stale_checkpoint_and_unknown_evidence_are_rejected(staging):
-    """A foreign checkpoint or invented card id must not route another lookup."""
-    first = handle_tool(
+def test_unknown_inner_evidence_closes_exhausted(staging, monkeypatch):
+    """An invented card id from the inner assessor must not route another lookup."""
+
+    def bad_assessor(prompt, **options):
+        del prompt, options
+        return {
+            "failed": False,
+            "tool_args": {
+                "decision": "continue",
+                "reason": "cites a card that was never returned",
+                "evidence_ids": ["mem-2026-01-01-fact-ffffffffffff"],
+                "strategy": "embed",
+                "next_query": "semicolon digest",
+            },
+        }
+
+    monkeypatch.setattr("worker_llm.run_worker_llm_oneshot", bad_assessor)
+    text = handle_tool(
         "recall_memory",
         {"query": "semicolon"},
         session_id="ckpt-stale",
         staging=staging,
     )
-    stale = handle_tool(
-        "recall_memory",
-        {
-            "query": "semicolon",
-            "checkpoint_id": "ckpt-does-not-exist",
-            "decision": "continue",
-            "reason": "stale",
-            "evidence_ids": [SEED],
-            "strategy": "embed",
-            "next_query": "semicolon digest",
-        },
-        session_id="ckpt-stale",
-        staging=staging,
-    )
-    assert "stale" in stale.lower() or "unknown checkpoint" in stale.lower()
-    bad = handle_tool(
-        "recall_memory",
-        {
-            "query": "semicolon",
-            "checkpoint_id": _checkpoint_id(first),
-            "decision": "continue",
-            "reason": "cites a card that was never returned",
-            "evidence_ids": ["mem-2026-01-01-fact-ffffffffffff"],
-            "strategy": "embed",
-            "next_query": "semicolon digest",
-        },
-        session_id="ckpt-stale",
-        staging=staging,
-    )
-    assert "evidence" in bad.lower()
+    assert "exhausted" in text.lower()
+    assert "evidence" in text.lower()
 
 
 def test_weekly_and_monthly_keyword_search_substitutes_recall_memory(monkeypatch):
@@ -4614,143 +4588,99 @@ def test_weekly_and_monthly_keyword_search_substitutes_recall_memory(monkeypatch
     assert ordinary == "GREP_RAN"
 
 
-def _request_tool_names(tools: list) -> list[str]:
-    """Read OpenAI function.name and Anthropic name rows from one tools list."""
-    names: list[str] = []
-    for row in tools or []:
-        if not isinstance(row, dict):
-            continue
-        fn = row.get("function")
-        if isinstance(fn, dict) and fn.get("name"):
-            names.append(str(fn["name"]))
-        elif row.get("name"):
-            names.append(str(row["name"]))
-    return names
-
-
-def test_checkpoint_block_sits_under_recall_header(staging):
-    """Spillover keeps a ~1500-char preview, so checkpoint fields must sit under the header."""
+def test_closed_recall_keeps_decision_under_the_header(staging):
+    """Spillover keeps a ~1500-char preview, so the terminal decision must sit under the header."""
     text = handle_tool(
         "recall_memory",
         {"query": "semicolon"},
         session_id="ckpt-header",
         staging=staging,
     )
-    ckpt_at = text.find("checkpoint_id:")
+    decision_at = text.find("decision:")
     body_at = text.find("## Memory / block ")
-    assert ckpt_at != -1, text
+    assert decision_at != -1, text
     assert body_at != -1, text
-    assert ckpt_at < body_at, text
+    assert decision_at < body_at, text
     preview = text[:1500]
-    assert "checkpoint_id:" in preview
+    assert "decision:" in preview
     assert "evidence_ids:" in preview
-    assert "novel_ids:" in preview
 
 
-def test_awaiting_checkpoint_request_keeps_only_recall_and_read_file(staging):
-    """While a checkpoint is open, MiniMax-CN must not see terminal or grep.
-
-    OpenAI chat completions take the string ``required``. Anthropic Messages
-    (MiniMax-CN) rejects that string with HTTP 400, so the same middleware
-    must emit ``{"type": "any"}`` on that wire.
-    """
-    from recall.tools import force_recall_checkpoint_request
-
-    handle_tool(
-        "recall_memory",
-        {"query": "semicolon"},
-        session_id="ckpt-tools",
-        staging=staging,
-    )
-    openai_tools = [
-        {"type": "function", "function": {"name": "recall_memory"}},
-        {"type": "function", "function": {"name": "read_file"}},
-        {"type": "function", "function": {"name": "terminal"}},
-        {"type": "function", "function": {"name": "search_files"}},
-    ]
-    rewritten = force_recall_checkpoint_request(
-        session_id="ckpt-tools",
-        request={"tools": openai_tools, "messages": []},
-    )
-    assert rewritten is not None
-    request = rewritten["request"]
-    assert _request_tool_names(request["tools"]) == ["recall_memory", "read_file"]
-    assert request["tool_choice"] == "required"
-
-    anthropic_tools = [
-        {"name": "recall_memory", "description": "recall"},
-        {"name": "read_file", "description": "read"},
-        {"name": "terminal", "description": "shell"},
-        {"name": "search_files", "description": "grep"},
-    ]
-    rewritten_anth = force_recall_checkpoint_request(
-        session_id="ckpt-tools",
-        api_mode="anthropic_messages",
-        request={"tools": anthropic_tools, "messages": []},
-    )
-    assert rewritten_anth is not None
-    anth_request = rewritten_anth["request"]
-    assert _request_tool_names(anth_request["tools"]) == ["recall_memory", "read_file"]
-    assert anth_request["tool_choice"] == {"type": "any"}
-
-
-def test_closed_checkpoint_request_does_not_shrink_tools(staging):
-    """A satisfied close must restore the original tool menu on the next request."""
-    from recall.tools import force_recall_checkpoint_request
-
-    first = handle_tool(
-        "recall_memory",
-        {"query": "semicolon"},
-        session_id="ckpt-closed",
-        staging=staging,
-    )
-    handle_tool(
-        "recall_memory",
-        {
-            "query": "semicolon",
-            "checkpoint_id": _checkpoint_id(first),
+def _satisfied_assessor(prompt, **options):
+    """Close the wrapped episode on the first page without a live worker call."""
+    del prompt, options
+    return {
+        "failed": False,
+        "tool_args": {
             "decision": "satisfied",
-            "reason": "The opened card already answers the question.",
-            "evidence_ids": [SEED],
+            "reason": "The first page already answers the query.",
+            "evidence_ids": [],
+            "missing": "",
+            "strategy": "",
         },
-        session_id="ckpt-closed",
-        staging=staging,
-    )
-    tools = [
-        {"type": "function", "function": {"name": "recall_memory"}},
-        {"type": "function", "function": {"name": "read_file"}},
-        {"type": "function", "function": {"name": "terminal"}},
-    ]
-    assert (
-        force_recall_checkpoint_request(
-            session_id="ckpt-closed",
-            request={"tools": tools, "messages": []},
-        )
-        is None
-    )
+    }
 
 
-def test_worker_llm_skips_checkpoint_tool_shrink(staging):
-    """Digest and weekly workers must keep their own tool menus during a chat checkpoint."""
-    from recall.tools import force_recall_checkpoint_request
-    from worker_llm import worker_llm_scope
+def test_wrapped_recall_closes_without_outer_checkpoint(staging, monkeypatch):
+    """One query-only recall_memory must finish the episode without a second submit."""
+    from recall import tools as recall_tools
 
-    handle_tool(
+    monkeypatch.setattr("worker_llm.run_worker_llm_oneshot", _satisfied_assessor)
+    text = handle_tool(
         "recall_memory",
         {"query": "semicolon"},
-        session_id="ckpt-worker",
+        session_id="wrap-close",
         staging=staging,
     )
-    tools = [
-        {"type": "function", "function": {"name": "recall_memory"}},
-        {"type": "function", "function": {"name": "terminal"}},
-    ]
-    with worker_llm_scope():
-        assert (
-            force_recall_checkpoint_request(
-                session_id="ckpt-worker",
-                request={"tools": tools, "messages": []},
-            )
-            is None
-        )
+    assert SEED in text
+    assert "Beginning: semicolon digest bug returned" in text
+    assert "decision: satisfied" in text
+    assert "Submit recall_memory with this checkpoint_id" not in text
+    live = recall_tools._EPISODES.get("wrap-close") or {}
+    assert live.get("open") is False
+
+
+def test_wrapped_recall_continue_retrieves_inside_one_call(tmp_path, monkeypatch):
+    """A continue assessment must run the follow-up lookup before the tool returns."""
+    ids = _write_overlap_staging(tmp_path)
+    calls = {"n": 0}
+
+    def assessor(prompt, **options):
+        del prompt, options
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return {
+                "failed": False,
+                "tool_args": {
+                    "decision": "continue",
+                    "reason": "Need the remaining overlap cards.",
+                    "evidence_ids": [ids["A"], ids["B"]],
+                    "missing": "C and D",
+                    "strategy": "refined_keyword",
+                    "next_query": "allfourtoken",
+                },
+            }
+        return {
+            "failed": False,
+            "tool_args": {
+                "decision": "satisfied",
+                "reason": "All four overlap cards are now in the episode.",
+                "evidence_ids": [ids["A"], ids["B"], ids["C"], ids["D"]],
+                "missing": "",
+                "strategy": "",
+            },
+        }
+
+    monkeypatch.setattr("worker_llm.run_worker_llm_oneshot", assessor)
+    text = handle_tool(
+        "recall_memory",
+        {"query": "pairabtoken"},
+        session_id="wrap-continue",
+        staging=tmp_path,
+    )
+    assert calls["n"] == 2
+    assert "uniquebodyA" in text and "uniquebodyB" in text
+    assert "uniquebodyC" in text and "uniquebodyD" in text
+    assert "decision: satisfied" in text
+    assert ids["C"] in text and ids["D"] in text
 

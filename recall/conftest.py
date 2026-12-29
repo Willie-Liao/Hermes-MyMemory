@@ -226,6 +226,31 @@ def staging(tmp_path: Path) -> Path:
 
 
 @pytest.fixture(autouse=True)
+def _stub_wrapped_recall_assessor(monkeypatch):
+    """Chat handle_tool now assesses inside the call; unit tests must not hit a live worker."""
+    import worker_llm
+
+    real = worker_llm.run_worker_llm_oneshot
+
+    def _satisfied(prompt, **options):
+        if str(options.get("purpose") or "") != "recall_checkpoint":
+            return real(prompt, **options)
+        del prompt
+        return {
+            "failed": False,
+            "tool_args": {
+                "decision": "satisfied",
+                "reason": "The retrieved cards already answer the query.",
+                "evidence_ids": [],
+                "missing": "",
+                "strategy": "",
+            },
+        }
+
+    monkeypatch.setattr("worker_llm.run_worker_llm_oneshot", _satisfied)
+
+
+@pytest.fixture(autouse=True)
 def _no_live_gte_weights(monkeypatch, tmp_path_factory):
     """Unit tests must not load ~/.cache GTE; Channel 4 is stubbed or fail-open."""
     missing = tmp_path_factory.mktemp("no-gte") / "missing.onnx"

@@ -29,6 +29,31 @@ from MyMemory.weekly.slash import handle_weekly
 from MyMemory.digest import digest
 
 
+@pytest.fixture(autouse=True)
+def _stub_wrapped_recall_assessor(monkeypatch):
+    """Provider recall_memory now assesses inside the call; unit tests must not hit a live worker."""
+    import worker_llm
+
+    real = worker_llm.run_worker_llm_oneshot
+
+    def _satisfied(prompt, **options):
+        if str(options.get("purpose") or "") != "recall_checkpoint":
+            return real(prompt, **options)
+        del prompt
+        return {
+            "failed": False,
+            "tool_args": {
+                "decision": "satisfied",
+                "reason": "The retrieved cards already answer the query.",
+                "evidence_ids": [],
+                "missing": "",
+                "strategy": "",
+            },
+        }
+
+    monkeypatch.setattr("worker_llm.run_worker_llm_oneshot", _satisfied)
+
+
 def _allow_mymemory_discovery(monkeypatch) -> None:
     """Local hermes-home may list MyMemory under plugins.disabled; discovery tests need it on."""
     from hermes_cli import plugins as plugins_mod
@@ -75,7 +100,7 @@ def test_init_py_registers_slash_without_hooks():
     assert 'if hasattr(ctx, "register_hook"):' in text
     assert 'if hasattr(ctx, "register_middleware"):' in text
     assert 'ctx.register_middleware("tool_execution", substitute_daily_search_with_recall)' in text
-    assert 'ctx.register_middleware("llm_request"' in text
+    assert 'ctx.register_middleware("llm_request"' not in text
     assert "hasattr" in text
     assert "register_memory_provider" in text
     assert "substitute_daily_search_with_recall" in text
@@ -189,7 +214,7 @@ def test_system_prompt_band_c_weekday_ladder_not_whole_week():
     text = MyMemoryProvider().system_prompt_block()
     assert "Band " not in text and "daily YAML" not in text
     assert "fact and event cards" in text
-    assert "checkpoint" in text.lower()
+    assert "assesses" in text.lower()
     assert "spillover" in text.lower() and "read_file" in text
     assert "daily" in text.lower() and "weekly" in text.lower() and "monthly" in text.lower()
     assert "decisions, preferences, workflows, constraints, exceptions, and procedures" in text

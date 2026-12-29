@@ -330,7 +330,6 @@ def register(ctx) -> None:
         )
     if hasattr(ctx, "register_hook"):
         from recall.tools import (
-            force_recall_checkpoint_request,
             post_tool_call,
             pre_tool_call,
             substitute_daily_search_with_recall,
@@ -342,7 +341,6 @@ def register(ctx) -> None:
             ctx.register_hook("post_tool_call", post_tool_call)
             if hasattr(ctx, "register_middleware"):
                 ctx.register_middleware("tool_execution", substitute_daily_search_with_recall)
-                ctx.register_middleware("llm_request", force_recall_checkpoint_request)
     if hasattr(ctx, "register_memory_provider"):
         ctx.register_memory_provider(MyMemoryProvider())
         home = Path(os.environ.get("HERMES_HOME") or (Path.home() / ".hermes"))

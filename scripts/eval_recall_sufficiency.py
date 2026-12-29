@@ -46,7 +46,7 @@ MINIMAX_MODEL = "MiniMax-M3.1-Flash"
 _COST_GATE = 2.0
 _MAX_COST_TURNS = 12
 _ID_LINE_RE = re.compile(r"(?m)^id:\s*(mem-\S+)\s*$")
-_CHECKPOINT_RE = re.compile(r"(?m)^checkpoint_id:\s*(\S+)\s*$")
+_DECISION_RE = re.compile(r"(?m)^decision:\s*(\S+)\s*$")
 FREEZE_DAY = date(2026, 11, 23)
 HOLDOUT = (
     ("daily", "2026-11-23.md"),
@@ -919,8 +919,8 @@ def _card_ids(text: str) -> list[str]:
     return _ID_LINE_RE.findall(text or "")
 
 
-def _checkpoint_id(text: str) -> str:
-    match = _CHECKPOINT_RE.search(text or "")
+def _decision(text: str) -> str:
+    match = _DECISION_RE.search(text or "")
     return match.group(1) if match else ""
 
 
@@ -945,8 +945,9 @@ def _execute_cost_tool(
 ) -> tuple[str, dict[str, Any]]:
     """Run one tool for the cost conversation and record grep or recall stats.
 
-    Baseline stops after the first recall so the loop is the only path that
-    can submit a checkpoint. A managed-folder search is counted and redirected.
+    Baseline still uses the raw first lookup. Loop mode runs the wrapped
+    recall_memory call, which assesses and follows up before returning.
+    A managed-folder search is counted and redirected.
     """
     from recall.tools import (
         _DAILY_SEARCH_TEACH,
@@ -972,8 +973,6 @@ def _execute_cost_tool(
         return "ordinary file search is outside this memory eval.\n", stats
     if name != "recall_memory":
         return f"unsupported tool {name}\n", stats
-    checkpoint_id = str(args.get("checkpoint_id") or "").strip()
-    decision = str(args.get("decision") or "").strip()
     if not loop:
         if oneshot_done:
             return "baseline already used its one recall_memory call.\n", stats
@@ -996,26 +995,22 @@ def _execute_cost_tool(
         session_id=session_id,
     )
     ids = _card_ids(raw)
-    novel_line = ""
+    round_n = 1
     for line in raw.splitlines():
-        if line.startswith("novel_ids:"):
-            novel_line = line.split(":", 1)[1]
+        if line.startswith("round:"):
+            try:
+                round_n = int(line.split(":", 1)[1].strip() or "1")
+            except ValueError:
+                round_n = 1
             break
-    novel_ids = [item.strip() for item in novel_line.split(",") if item.strip()]
-    if checkpoint_id or decision:
-        stats["decision"] = decision
-        if "stop:" in raw:
-            stats["stop"] = next(
-                (line for line in raw.splitlines() if line.startswith("stop:")),
-                "",
-            )
-        if decision == "continue" or (not decision and ids):
-            stats["recall_rounds"] = 1
-            stats["novel"] = len(novel_ids) if novel_ids else 0
-            stats["duplicate"] = max(0, len(ids) - stats["novel"])
-    else:
-        stats["recall_rounds"] = 1
-        stats["novel"] = len(novel_ids) if novel_ids else len(ids)
+    stats["decision"] = _decision(raw)
+    stats["recall_rounds"] = round_n
+    stats["novel"] = len(ids)
+    if "stop:" in raw:
+        stats["stop"] = next(
+            (line for line in raw.splitlines() if line.startswith("stop:")),
+            "",
+        )
     return raw, stats
 
 
@@ -1052,7 +1047,6 @@ def run_cost_conversation(
     duplicate = 0
     grep_attempts = 0
     oneshot_done = False
-    awaiting_checkpoint = False
     history_reread = False
     first_prompt = 0
     answer = ""
@@ -1061,8 +1055,6 @@ def run_cost_conversation(
     seen_ids: set[str] = set()
     for turn in range(_MAX_COST_TURNS):
         tool_choice = None
-        if loop and awaiting_checkpoint:
-            tool_choice = {"type": "tool", "name": "recall_memory"}
         result = _minimax_complete(
             url=url,
             key=key,
@@ -1108,7 +1100,7 @@ def run_cost_conversation(
                 loop=loop,
                 oneshot_done=oneshot_done,
             )
-            if name == "recall_memory" and not str(args.get("checkpoint_id") or "").strip():
+            if name == "recall_memory":
                 oneshot_done = True
             recall_rounds += int(stats["recall_rounds"])
             novel += int(stats["novel"])
@@ -1118,14 +1110,6 @@ def run_cost_conversation(
                 decisions.append(str(stats["decision"]))
             for mem_id in _card_ids(output):
                 seen_ids.add(mem_id)
-            if loop and _checkpoint_id(output) and "stop:" not in output:
-                awaiting_checkpoint = True
-            if "stop:" in output or str(args.get("decision") or "") in {
-                "satisfied",
-                "original_source",
-                "exhausted",
-            }:
-                awaiting_checkpoint = False
             tool_results.append(
                 {
                     "type": "tool_result",
@@ -1134,7 +1118,7 @@ def run_cost_conversation(
                 }
             )
         messages.append({"role": "user", "content": tool_results})
-        if text and not awaiting_checkpoint and not loop:
+        if text and not loop:
             answer = text
             break
     else:
