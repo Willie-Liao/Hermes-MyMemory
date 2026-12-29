@@ -1,0 +1,26 @@
+# One-shot: local gh credentials are expired, so GitHub Actions publishes the
+# already-pushed v1.5.4 tag as a GitHub Release.
+name: Publish v1.5.4
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create GitHub Release for existing tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view v1.5.4 --repo Willie-Liao/Hermes-MyMemory >/dev/null 2>&1; then
+            echo "release already exists"
+          else
+            gh release create v1.5.4 \
+              --repo Willie-Liao/Hermes-MyMemory \
+              --title "MyMemory 1.5.4" \
+              --notes "Pin recall_checkpoint to Inferway DeepSeek, restore MyMemory.recall if config.yaml is regenerated, and fall back to the chat model with an agent-visible note if Inferway fails." \
+              --latest
+          fi
+          gh release view v1.5.4 --repo Willie-Liao/Hermes-MyMemory
