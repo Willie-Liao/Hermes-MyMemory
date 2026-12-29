@@ -80,6 +80,12 @@ plugins:
         model: mimo-v2.5
         worker_llm:
           monthly: { provider: xiaomi, model: mimo-v2.5 }
+      recall:
+        provider: inferway
+        model: deepseek/deepseek-v4.1-flash-1017-zdr
+        base_url: https://api.inferway.ai/v1
+        worker_llm:
+          checkpoint: { provider: inferway, model: deepseek/deepseek-v4.1-flash-1017-zdr, base_url: https://api.inferway.ai/v1 }
       retention:
         allow_tool_override: false
 ```

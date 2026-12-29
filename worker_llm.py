@@ -235,7 +235,11 @@ def _inherit_provider_endpoint(raw: Mapping[str, Any], out: dict[str, str]) -> N
 
 
 def _worker_llm_lane(plugin: str, purpose: str) -> str | None:
-    """Map ledger purpose → config.yaml worker_llm.<lane>."""
+    """Map ledger purpose → config.yaml worker_llm.<lane>.
+
+    recall_checkpoint needs its own lane so a digest or chat model cannot
+    silently become the inner assessor after MyMemory.recall is declared.
+    """
     plug = str(plugin or "").strip()
     why = str(purpose or "").strip()
     if plug == "memory-digest":
@@ -250,6 +254,8 @@ def _worker_llm_lane(plugin: str, purpose: str) -> str | None:
         return "weekly"
     if plug == "memory-monthly":
         return "monthly"
+    if plug == "memory-recall" and why == "recall_checkpoint":
+        return "checkpoint"
     return None
 
 
@@ -282,6 +288,8 @@ def _plugin_worker_runtime(plugin: str, purpose: str = "") -> dict[str, str]:
 
     An unmapped guidance block left the fill on the chat model, or on a
     hardcoded id, so the model written in config never reached the request.
+    memory-recall had the same hole: checkpoint inherited MiniMax chat even
+    when digest already ran Inferway DeepSeek.
     Returning {} used to make oneshot resurrect MiMo.
     """
     name = str(plugin or "").strip()
@@ -311,6 +319,7 @@ def _plugin_worker_runtime(plugin: str, purpose: str = "") -> dict[str, str]:
             "memory-retention": "retention",
             "memory-monthly": "monthly",
             "memory-guidance": "guidance",
+            "memory-recall": "recall",
         }.get(name)
         my_memory = table.get("MyMemory")
         if nested_key and isinstance(my_memory, dict):
@@ -2153,11 +2162,14 @@ def run_worker_llm_oneshot(
     timeout_s: float | None = None,
     max_retries: int | None = None,
     required_model: str | None = None,
+    use_chat_runtime: bool = False,
 ) -> dict[str, Any]:
     """Keep bounded worker calls out of the nested Hermes agent loop.
 
     Exact-model experiments can refuse a misconfigured lane before sending any
     conversation data, and verify the served model before using the response.
+    ``use_chat_runtime`` skips the plugin overlay so a failed recall Inferway
+    call can retry the same tool schema on the chat model.
 
     A changing tool list misses the provider prompt cache, so a caller that
     repeats one prompt can pass ``tool_menu`` and vary only ``force_tool_name``.
@@ -2172,7 +2184,22 @@ def run_worker_llm_oneshot(
     """
     _ensure_hermes_dotenv()
     started = time.perf_counter()
-    plugin_runtime = _plugin_worker_runtime(plugin, purpose)
+    if use_chat_runtime:
+        path = _hermes_home() / "config.yaml"
+        try:
+            import yaml
+
+            raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        except Exception:
+            raw = {}
+        if not isinstance(raw, dict):
+            raw = {}
+        plugin_runtime = _runtime_from_mapping(
+            raw.get("model") if isinstance(raw.get("model"), Mapping) else None
+        )
+        _inherit_provider_endpoint(raw, plugin_runtime)
+    else:
+        plugin_runtime = _plugin_worker_runtime(plugin, purpose)
     provider = str(plugin_runtime.get("provider") or "").strip()
     model = str(plugin_runtime.get("model") or "").strip()
     provider, model = _maybe_k2_worker(provider, model)

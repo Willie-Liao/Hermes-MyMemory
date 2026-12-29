@@ -153,7 +153,50 @@ def test_worker_from_chat_pins_lanes_and_keeps_chat_model(tmp_path: Path):
     assert digest["worker_llm"]["phase1"]["model"] == "MiniMax-M3"
     weekly = data["plugins"]["entries"]["MyMemory"]["weekly"]
     assert weekly["weekly_brief_weixin"] == "keep-me@im.wechat"
+    recall = data["plugins"]["entries"]["MyMemory"]["recall"]
+    assert recall["provider"] == "inferway"
+    assert recall["model"] == "deepseek/deepseek-v4.1-flash-1017-zdr"
+    assert recall["base_url"] == "https://api.inferway.ai/v1"
+    assert recall["worker_llm"]["checkpoint"]["model"] == "deepseek/deepseek-v4.1-flash-1017-zdr"
+    assert recall["worker_llm"]["checkpoint"]["base_url"] == "https://api.inferway.ai/v1"
     assert (home / "config.yaml.bak-mymemory-install").is_file()
+
+
+def test_install_keeps_an_existing_recall_model(tmp_path: Path):
+    """A declared recall lane must survive --worker-from-chat so MiniMax cannot steal it."""
+    home = tmp_path / "hermes"
+    home.mkdir()
+    (home / "config.yaml").write_text(
+        textwrap.dedent(
+            """\
+            model:
+              default: MiniMax-M3
+              provider: minimax-cn
+              base_url: https://api.minimax.chat/v1
+            plugins:
+              entries:
+                MyMemory:
+                  recall:
+                    provider: inferway
+                    model: deepseek/deepseek-v4.1-flash-1214-zdr
+                    worker_llm:
+                      checkpoint:
+                        provider: inferway
+                        model: deepseek/deepseek-v4.1-flash-1214-zdr
+            """
+        ),
+        encoding="utf-8",
+    )
+    (home / ".env").write_text("MINIMAX_CN_API_KEY=secret-not-for-stdout\n", encoding="utf-8")
+    (tmp_path / "bin").mkdir(exist_ok=True)
+    hermes = _stub_hermes(tmp_path / "bin")
+    proc = _run_install(home, hermes, ["--worker-from-chat"])
+    combined = proc.stdout + proc.stderr
+    assert proc.returncode == 0, combined
+    data = yaml.safe_load((home / "config.yaml").read_text(encoding="utf-8"))
+    recall = data["plugins"]["entries"]["MyMemory"]["recall"]
+    assert recall["model"] == "deepseek/deepseek-v4.1-flash-1214-zdr"
+    assert data["plugins"]["entries"]["MyMemory"]["digest"]["model"] == "MiniMax-M3"
 
 
 def test_custom_worker_env_upserts_key_only(tmp_path: Path):

@@ -729,6 +729,27 @@ mm["retention"] = retention
 if "allow_tool_override" not in retention:
     retention["allow_tool_override"] = False
 
+# Recall stays on Inferway DeepSeek even when digest/weekly/monthly follow chat.
+# Overwriting a declared lane would put checkpoint back on MiniMax.
+recall = as_dict(mm.get("recall"))
+mm["recall"] = recall
+if not str(recall.get("provider") or "").strip() or not str(recall.get("model") or "").strip():
+    recall["provider"] = "inferway"
+    recall["model"] = "deepseek/deepseek-v4.1-flash-1017-zdr"
+if not str(recall.get("base_url") or "").strip():
+    recall["base_url"] = "https://api.inferway.ai/v1"
+if "allow_tool_override" not in recall:
+    recall["allow_tool_override"] = False
+recall_lanes = as_dict(recall.get("worker_llm"))
+recall["worker_llm"] = recall_lanes
+checkpoint = as_dict(recall_lanes.get("checkpoint"))
+recall_lanes["checkpoint"] = checkpoint
+if not str(checkpoint.get("provider") or "").strip() or not str(checkpoint.get("model") or "").strip():
+    checkpoint["provider"] = str(recall.get("provider") or "inferway")
+    checkpoint["model"] = str(recall.get("model") or "deepseek/deepseek-v4.1-flash-1017-zdr")
+if not str(checkpoint.get("base_url") or "").strip():
+    checkpoint["base_url"] = str(recall.get("base_url") or "https://api.inferway.ai/v1")
+
 if engine == "ruamel" and ruamel_yaml is not None:
     with cfg_path.open("w", encoding="utf-8") as fh:
         ruamel_yaml.dump(data, fh)

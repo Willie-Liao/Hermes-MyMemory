@@ -4684,3 +4684,65 @@ def test_wrapped_recall_continue_retrieves_inside_one_call(tmp_path, monkeypatch
     assert "decision: satisfied" in text
     assert ids["C"] in text and ids["D"] in text
 
+
+def test_checkpoint_inferway_failure_retries_chat_and_notes_the_agent(staging, monkeypatch):
+    """A failed Inferway assessor must retry chat and tell the outer agent, not exhaust immediately."""
+    calls: list[dict] = []
+
+    def assessor(prompt, **options):
+        del prompt
+        calls.append(dict(options))
+        if not options.get("use_chat_runtime"):
+            return {
+                "failed": True,
+                "llm_issue": "connection",
+                "model": "deepseek/deepseek-v4.1-flash-1017-zdr",
+                "final_response": "inferway down",
+            }
+        return {
+            "failed": False,
+            "tool_args": {
+                "decision": "satisfied",
+                "reason": "Chat fallback assessed the retrieved cards.",
+                "evidence_ids": [],
+                "missing": "",
+                "strategy": "",
+            },
+        }
+
+    monkeypatch.setattr("worker_llm.run_worker_llm_oneshot", assessor)
+    text = handle_tool(
+        "recall_memory",
+        {"query": SEED},
+        session_id="ckpt-fallback",
+        staging=staging,
+    )
+    assert len(calls) == 2
+    assert calls[0].get("use_chat_runtime") in (None, False)
+    assert calls[1].get("use_chat_runtime") is True
+    assert "note: recall_checkpoint" in text
+    assert "retried chat model" in text
+    assert "decision: satisfied" in text
+
+
+def test_checkpoint_chat_fallback_failure_still_closes_exhausted(staging, monkeypatch):
+    """If chat also fails, the outer agent still sees the exhausted reason."""
+
+    def assessor(prompt, **options):
+        del prompt, options
+        return {
+            "failed": True,
+            "llm_issue": "connection",
+            "final_response": "both models down",
+        }
+
+    monkeypatch.setattr("worker_llm.run_worker_llm_oneshot", assessor)
+    text = handle_tool(
+        "recall_memory",
+        {"query": SEED},
+        session_id="ckpt-fallback-fail",
+        staging=staging,
+    )
+    assert "exhausted" in text.lower()
+    assert "connection" in text or "both models down" in text
+

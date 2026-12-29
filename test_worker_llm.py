@@ -2453,3 +2453,145 @@ def test_request_400_is_an_issue(tmp_path, monkeypatch):
         (tmp_path / "metrics" / "llm-usage.jsonl").read_text(encoding="utf-8").strip().splitlines()[-1]
     )
     assert rec["wire"] == "openai"
+
+
+def test_recall_checkpoint_uses_nested_inferway_recall_block(tmp_path, monkeypatch):
+    """recall_checkpoint must read MyMemory.recall so it does not inherit the chat MiniMax model."""
+    wl = _load_worker_llm()
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("MINIMAX_CN_API_KEY", "mm-key")
+    monkeypatch.setenv("MINIMAX_CN_BASE_URL", "https://api.minimax.chat/v1")
+    monkeypatch.setenv("INFERWAY_API_KEY", "iw-key")
+    monkeypatch.setenv("INFERWAY_BASE_URL", "https://api.inferway.ai/v1")
+    (tmp_path / "config.yaml").write_text(
+        "model:\n"
+        "  provider: minimax-cn\n"
+        "  default: MiniMax-M3.1-Flash\n"
+        "providers:\n"
+        "  inferway:\n"
+        "    api: https://api.inferway.ai/v1\n"
+        "plugins:\n"
+        "  entries:\n"
+        "    MyMemory:\n"
+        "      recall:\n"
+        "        provider: inferway\n"
+        "        model: deepseek/deepseek-v4.1-flash-1017-zdr\n"
+        "        worker_llm:\n"
+        "          checkpoint:\n"
+        "            provider: inferway\n"
+        "            model: deepseek/deepseek-v4.1-flash-1017-zdr\n",
+        encoding="utf-8",
+    )
+    runtime = wl._plugin_worker_runtime("memory-recall", "recall_checkpoint")
+    assert runtime["provider"] == "inferway"
+    assert runtime["model"] == "deepseek/deepseek-v4.1-flash-1017-zdr"
+    seen: dict = {}
+    _install_fake_openai(
+        monkeypatch,
+        seen=seen,
+        message={"content": "", "tool_calls": None},
+    )
+    out = wl.run_worker_llm_oneshot(
+        "hi", plugin="memory-recall", purpose="recall_checkpoint"
+    )
+    assert out["failed"] is False
+    assert seen["create"]["model"] == "deepseek/deepseek-v4.1-flash-1017-zdr"
+    assert seen["client"]["base_url"] == "https://api.inferway.ai/v1"
+
+
+def test_recall_checkpoint_without_recall_block_follows_chat(tmp_path, monkeypatch):
+    """A missing MyMemory.recall block keeps checkpoint on chat until the lane is declared."""
+    wl = _load_worker_llm()
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("MINIMAX_CN_API_KEY", "mm-key")
+    monkeypatch.setenv("MINIMAX_CN_BASE_URL", "https://api.minimax.chat/v1")
+    (tmp_path / "config.yaml").write_text(
+        "model:\n"
+        "  provider: minimax-cn\n"
+        "  default: MiniMax-M3.1-Flash\n"
+        "plugins:\n"
+        "  entries:\n"
+        "    MyMemory:\n"
+        "      digest:\n"
+        "        provider: inferway\n"
+        "        model: deepseek/deepseek-v4.1-flash-1017-zdr\n",
+        encoding="utf-8",
+    )
+    runtime = wl._plugin_worker_runtime("memory-recall", "recall_checkpoint")
+    assert runtime["provider"] == "minimax-cn"
+    assert runtime["model"] == "MiniMax-M3.1-Flash"
+
+
+def test_recall_checkpoint_lane_does_not_move_digest_phase2(tmp_path, monkeypatch):
+    """A recall checkpoint overlay must not rewrite digest-dedup."""
+    wl = _load_worker_llm()
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("MINIMAX_CN_API_KEY", "mm-key")
+    monkeypatch.setenv("MINIMAX_CN_BASE_URL", "https://api.minimax.chat/v1")
+    monkeypatch.setenv("INFERWAY_API_KEY", "iw-key")
+    monkeypatch.setenv("INFERWAY_BASE_URL", "https://api.inferway.ai/v1")
+    monkeypatch.setenv("KIMI_API_KEY", "kimi-key")
+    monkeypatch.setenv("KIMI_BASE_URL", "https://api.kimi.com/coding/v1")
+    (tmp_path / "config.yaml").write_text(
+        "model:\n"
+        "  provider: minimax-cn\n"
+        "  default: MiniMax-M3\n"
+        "plugins:\n"
+        "  entries:\n"
+        "    MyMemory:\n"
+        "      digest:\n"
+        "        worker_llm:\n"
+        "          phase2:\n"
+        "            provider: kimi-coding\n"
+        "            model: other-model\n"
+        "      recall:\n"
+        "        provider: inferway\n"
+        "        model: deepseek/deepseek-v4.1-flash-1017-zdr\n"
+        "        worker_llm:\n"
+        "          checkpoint:\n"
+        "            provider: inferway\n"
+        "            model: deepseek/deepseek-v4.1-flash-1017-zdr\n",
+        encoding="utf-8",
+    )
+    recall = wl._plugin_worker_runtime("memory-recall", "recall_checkpoint")
+    digest = wl._plugin_worker_runtime("memory-digest", "digest-dedup")
+    assert recall["model"] == "deepseek/deepseek-v4.1-flash-1017-zdr"
+    assert digest["model"] == "other-model"
+    assert digest["provider"] == "kimi-coding"
+
+
+def test_oneshot_chat_runtime_ignores_recall_inferway_overlay(tmp_path, monkeypatch):
+    """A checkpoint fallback must call chat MiniMax even when MyMemory.recall names Inferway."""
+    wl = _load_worker_llm()
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("MINIMAX_CN_API_KEY", "mm-key")
+    monkeypatch.setenv("MINIMAX_CN_BASE_URL", "https://api.minimax.chat/v1")
+    monkeypatch.setenv("INFERWAY_API_KEY", "iw-key")
+    monkeypatch.setenv("INFERWAY_BASE_URL", "https://api.inferway.ai/v1")
+    (tmp_path / "config.yaml").write_text(
+        "model:\n"
+        "  provider: minimax-cn\n"
+        "  default: MiniMax-M3.1-Flash\n"
+        "plugins:\n"
+        "  entries:\n"
+        "    MyMemory:\n"
+        "      recall:\n"
+        "        provider: inferway\n"
+        "        model: deepseek/deepseek-v4.1-flash-1017-zdr\n",
+        encoding="utf-8",
+    )
+    seen: dict = {}
+    _install_fake_openai(
+        monkeypatch,
+        seen=seen,
+        message={"content": "", "tool_calls": None},
+    )
+    out = wl.run_worker_llm_oneshot(
+        "hi",
+        plugin="memory-recall",
+        purpose="recall_checkpoint",
+        use_chat_runtime=True,
+    )
+    assert out["failed"] is False
+    assert seen["create"]["model"] == "MiniMax-M3.1-Flash"
+    assert seen["client"]["base_url"] == "https://api.minimax.chat/v1"

@@ -89,3 +89,65 @@ def test_corrupt_config_does_not_raise(tmp_path, monkeypatch):
     home = _home(tmp_path, monkeypatch)
     (home / "config.yaml").write_text(":\n  [\n", encoding="utf-8")
     assert worker_config.ensure_worker_block(home) is False
+
+
+def test_stock_file_without_a_pin_restores_inferway_recall(tmp_path, monkeypatch):
+    """A regenerated file with no pin must put recall on Inferway DeepSeek, not chat."""
+    home = _home(tmp_path, monkeypatch)
+    (home / "config.yaml").write_text("model:\n  default: MiniMax-M3\n", encoding="utf-8")
+    assert worker_config.ensure_worker_block(home) is True
+    data = yaml.safe_load((home / "config.yaml").read_text(encoding="utf-8"))
+    recall = data["plugins"]["entries"]["MyMemory"]["recall"]
+    assert recall["provider"] == "inferway"
+    assert recall["model"] == "deepseek/deepseek-v4.1-flash-1017-zdr"
+    assert recall["base_url"] == "https://api.inferway.ai/v1"
+    assert recall["worker_llm"]["checkpoint"]["model"] == "deepseek/deepseek-v4.1-flash-1017-zdr"
+    assert recall["worker_llm"]["checkpoint"]["base_url"] == "https://api.inferway.ai/v1"
+    assert data["plugins"]["entries"]["MyMemory"]["monthly"]["model"] == "MiniMax-M2.5"
+    assert data["model"]["default"] == "MiniMax-M3"
+
+
+def test_complete_digest_block_missing_recall_is_filled(tmp_path, monkeypatch):
+    """Digest/weekly/monthly can already be complete while recall is still absent."""
+    home = _home(tmp_path, monkeypatch)
+    block = worker_config.default_worker_block()
+    block.pop("recall", None)
+    block["digest"]["provider"] = "inferway"
+    block["digest"]["model"] = "deepseek/deepseek-v4.1-flash-1017-zdr"
+    for lane in block["digest"]["worker_llm"].values():
+        lane["provider"] = "inferway"
+        lane["model"] = "deepseek/deepseek-v4.1-flash-1017-zdr"
+    text = yaml.safe_dump(
+        {"model": {"default": "MiniMax-M3.1-Flash", "provider": "minimax-cn"}, "plugins": {"entries": {"MyMemory": block}}},
+        sort_keys=False,
+    )
+    (home / "config.yaml").write_text(text, encoding="utf-8")
+    assert worker_config.ensure_worker_block(home) is True
+    data = yaml.safe_load((home / "config.yaml").read_text(encoding="utf-8"))
+    mine = data["plugins"]["entries"]["MyMemory"]
+    assert mine["digest"]["model"] == "deepseek/deepseek-v4.1-flash-1017-zdr"
+    assert mine["recall"]["model"] == "deepseek/deepseek-v4.1-flash-1017-zdr"
+    assert data["model"]["default"] == "MiniMax-M3.1-Flash"
+
+
+def test_old_pin_without_recall_keeps_digest_and_fills_inferway_recall(tmp_path, monkeypatch):
+    """An older pin must still restore Inferway digest lanes after recall is added."""
+    home = _home(tmp_path, monkeypatch)
+    pin = worker_config.default_worker_block()
+    pin.pop("recall", None)
+    pin["digest"]["provider"] = "inferway"
+    pin["digest"]["model"] = "deepseek/deepseek-v4.1-flash-1017-zdr"
+    for lane in pin["digest"]["worker_llm"].values():
+        lane["provider"] = "inferway"
+        lane["model"] = "deepseek/deepseek-v4.1-flash-1017-zdr"
+    worker_config.pin_path(home).write_text(yaml.safe_dump(pin, sort_keys=False), encoding="utf-8")
+    (home / "config.yaml").write_text("model:\n  default: MiniMax-M3\n", encoding="utf-8")
+    assert worker_config.ensure_worker_block(home) is True
+    data = yaml.safe_load((home / "config.yaml").read_text(encoding="utf-8"))
+    mine = data["plugins"]["entries"]["MyMemory"]
+    assert mine["digest"]["provider"] == "inferway"
+    assert mine["digest"]["model"] == "deepseek/deepseek-v4.1-flash-1017-zdr"
+    assert mine["recall"]["provider"] == "inferway"
+    assert mine["recall"]["model"] == "deepseek/deepseek-v4.1-flash-1017-zdr"
+    saved = yaml.safe_load(worker_config.pin_path(home).read_text(encoding="utf-8"))
+    assert saved["recall"]["model"] == "deepseek/deepseek-v4.1-flash-1017-zdr"
