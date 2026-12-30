@@ -14,7 +14,10 @@ Every handler returns plain text and never raises.
 
 from __future__ import annotations
 
+import fcntl
 import importlib.util
+import ipaddress
+import json
 import os
 import re
 import shlex
@@ -216,6 +219,58 @@ def _ui_share_url() -> str:
 def _ui_probe_url() -> str:
     """Always probe the process on this host (not the public share URL)."""
     return _LOCAL_UI_URL
+
+
+def _ui_tailscale_url() -> tuple[str | None, str | None]:
+    """Return a tailnet-only share endpoint when Cloudflare cannot supply a link.
+
+    Read the macOS app CLI path explicitly: Hermes usually does not inherit the
+    GUI application's binary directory in PATH. MagicDNS is stable across network
+    moves; the tailnet IPv4 address is the fallback. WEEKLY_UI_TAILSCALE_URL is the manual
+    escape hatch for a renamed machine or a custom Hermes wrapper.
+    """
+    override = (os.environ.get("WEEKLY_UI_TAILSCALE_URL") or "").strip().rstrip("/")
+    if override:
+        return override, None
+    binary = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
+    if not Path(binary).is_file():
+        return None, f"Tailscale app CLI not found at {binary}"
+    try:
+        proc = subprocess.run(
+            [binary, "status", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return None, f"cannot read Tailscale status: {exc}"
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()[-300:]
+        return None, f"Tailscale status failed{': ' + detail if detail else ''}"
+    try:
+        status = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        return None, "Tailscale status returned invalid JSON"
+    if status.get("BackendState") != "Running":
+        return None, "Tailscale is not running; enable it on the Mac mini"
+
+    self_node = status.get("Self")
+    if not isinstance(self_node, dict) or not self_node.get("Online", False):
+        return None, "Tailscale node is offline; enable it on the Mac mini"
+    dns = str(self_node.get("DNSName") or "").strip().rstrip(".")
+    if dns:
+        return f"http://{dns}:3000", None
+    ips = self_node.get("TailscaleIPs")
+    if not isinstance(ips, list):
+        return None, "Tailscale did not return this node's share address"
+    for raw in ips:
+        try:
+            address = ipaddress.ip_address(str(raw))
+        except ValueError:
+            continue
+        if address.version == 4 and address in ipaddress.ip_network("100.64.0.0/10"):
+            return f"http://{address}:3000", None
+    return None, "Tailscale has no usable MagicDNS name or tailnet IPv4 address"
 
 
 def _ui_probe(url: str) -> bool:
@@ -438,7 +493,7 @@ def _format_ui_ready(share_url: str, *, note: str | None = None) -> str:
 
 
 def _ensure_ui_server() -> tuple[str, str | None]:
-    """Bring loopback :3000 up before Cloudflare, or /weekly ui never starts trycloudflare.
+    """Serialize local server startup so concurrent slash requests cannot race on :3000.
 
     Cloud copies of this plugin omit gitignored ``node_modules``, so ``tsx`` is missing and
     ``npm run dev`` dies immediately. Tunnel start is gated on this probe succeeding.
@@ -448,87 +503,102 @@ def _ensure_ui_server() -> tuple[str, str | None]:
     if _ui_probe(probe_url):
         return share_url, None
 
-    ui_dir = _ui_dir()
-    if not ui_dir.is_dir():
-        return share_url, f"UI directory missing: {ui_dir}"
+    lock_path = _tunnel_log_path().with_name("weekly-ui-start.lock")
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_fh = lock_path.open("a", encoding="utf-8")
+    except OSError as exc:
+        return share_url, f"cannot coordinate UI startup with {lock_path}: {exc}"
 
-    env = os.environ.copy()
-    if "HERMES_HOME" not in env:
-        # Prefer sibling hermes-home when unset (dev / test).
-        candidate = Path(__file__).resolve().parents[3]
-        if (candidate / "memories").exists() or (candidate / "config.yaml").exists():
-            env["HERMES_HOME"] = str(candidate)
-
-    log_path = _tunnel_log_path().with_name("weekly-ui-dev.log")
-    if not (ui_dir / "node_modules").is_dir():
+    with lock_fh:
         try:
-            install = subprocess.run(
-                ["npm", "install"],
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        except OSError as exc:
+            return share_url, f"cannot lock UI startup with {lock_path}: {exc}"
+        if _ui_probe(probe_url):
+            return share_url, None
+
+        ui_dir = _ui_dir()
+        if not ui_dir.is_dir():
+            return share_url, f"UI directory missing: {ui_dir}"
+
+        env = os.environ.copy()
+        if "HERMES_HOME" not in env:
+            # Prefer sibling hermes-home when unset (dev / test).
+            candidate = Path(__file__).resolve().parents[3]
+            if (candidate / "memories").exists() or (candidate / "config.yaml").exists():
+                env["HERMES_HOME"] = str(candidate)
+
+        log_path = _tunnel_log_path().with_name("weekly-ui-dev.log")
+        if not (ui_dir / "node_modules").is_dir():
+            try:
+                install = subprocess.run(
+                    ["npm", "install"],
+                    cwd=str(ui_dir),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=_UI_INSTALL_WAIT_SECONDS,
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                return share_url, f"npm install failed in {ui_dir}: {exc}"
+            try:
+                log_path.write_text(
+                    (install.stdout or "") + (install.stderr or ""),
+                    encoding="utf-8",
+                )
+            except OSError:
+                pass
+            if install.returncode != 0:
+                tail = ((install.stderr or install.stdout or "")[-800:]).strip()
+                return share_url, (
+                    f"npm install failed in {ui_dir} (exit {install.returncode})"
+                    + (f": {tail}" if tail else "")
+                )
+
+        try:
+            log_fh = log_path.open("a", encoding="utf-8")
+        except OSError:
+            log_fh = subprocess.DEVNULL
+        try:
+            subprocess.Popen(
+                ["npm", "run", "dev"],
                 cwd=str(ui_dir),
                 env=env,
-                capture_output=True,
-                text=True,
-                timeout=_UI_INSTALL_WAIT_SECONDS,
+                stdout=log_fh,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
             )
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            return share_url, f"npm install failed in {ui_dir}: {exc}"
-        try:
-            log_path.write_text(
-                (install.stdout or "") + (install.stderr or ""),
-                encoding="utf-8",
-            )
-        except OSError:
-            pass
-        if install.returncode != 0:
-            tail = ((install.stderr or install.stdout or "")[-800:]).strip()
-            return share_url, (
-                f"npm install failed in {ui_dir} (exit {install.returncode})"
-                + (f": {tail}" if tail else "")
-            )
-
-    try:
-        log_fh = log_path.open("a", encoding="utf-8")
-    except OSError:
-        log_fh = subprocess.DEVNULL
-    try:
-        subprocess.Popen(
-            ["npm", "run", "dev"],
-            cwd=str(ui_dir),
-            env=env,
-            stdout=log_fh,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
-    except OSError as exc:
+        except OSError as exc:
+            if log_fh is not subprocess.DEVNULL:
+                try:
+                    log_fh.close()
+                except OSError:
+                    pass
+            return share_url, f"failed to spawn `npm run dev` in {ui_dir}: {exc}"
         if log_fh is not subprocess.DEVNULL:
             try:
                 log_fh.close()
             except OSError:
                 pass
-        return share_url, f"failed to spawn `npm run dev` in {ui_dir}: {exc}"
-    if log_fh is not subprocess.DEVNULL:
+
+        deadline = time.monotonic() + _UI_START_WAIT_SECONDS
+        while time.monotonic() < deadline:
+            if _ui_probe(probe_url):
+                return share_url, None
+            time.sleep(_UI_POLL_INTERVAL)
+
+        tail = ""
         try:
-            log_fh.close()
+            tail = log_path.read_text(encoding="utf-8", errors="replace")[-800:].strip()
         except OSError:
             pass
-
-    deadline = time.monotonic() + _UI_START_WAIT_SECONDS
-    while time.monotonic() < deadline:
-        if _ui_probe(probe_url):
-            return share_url, None
-        time.sleep(_UI_POLL_INTERVAL)
-
-    tail = ""
-    try:
-        tail = log_path.read_text(encoding="utf-8", errors="replace")[-800:].strip()
-    except OSError:
-        pass
-    detail = f" (log: {log_path}" + (f"; {tail}" if tail else "") + ")"
-    return (
-        share_url,
-        f"UI did not become ready at {probe_url} within {_UI_START_WAIT_SECONDS:.0f}s "
-        f"(started `npm run dev` under {ui_dir}){detail}",
-    )
+        detail = f" (log: {log_path}" + (f"; {tail}" if tail else "") + ")"
+        return (
+            share_url,
+            f"UI did not become ready at {probe_url} within {_UI_START_WAIT_SECONDS:.0f}s "
+            f"(started `npm run dev` under {ui_dir}){detail}",
+        )
 
 
 def _ui() -> str:
@@ -540,16 +610,27 @@ def _ui() -> str:
     if tunnel_url:
         return _format_ui_ready(tunnel_url)
 
-    note = None
+    tailscale_url = None
+    tailscale_err = None
+    if not os.environ.get("WEEKLY_UI_URL", "").strip():
+        tailscale_url, tailscale_err = _ui_tailscale_url()
+    if tailscale_url:
+        return _format_ui_ready(
+            tailscale_url,
+            note="Tailscale fallback: connect both devices to the same tailnet"
+            + (f"; Cloudflare unavailable: {tunnel_err}" if tunnel_err else ""),
+        )
+
+    note = f"Tailscale fallback unavailable: {tailscale_err}"
     if tunnel_err:
-        note = f"tunnel unavailable: {tunnel_err}"
+        note = f"{note}; Cloudflare unavailable: {tunnel_err}"
     return _format_ui_ready(fallback_url, note=note)
 
 
 def _help() -> str:
     return (
         "/weekly commands:\n"
-        "  /weekly ui               start UI + Cloudflare tunnel; share phone link\n"
+        "  /weekly ui               start UI; Cloudflare link, else Tailscale fallback\n"
         "  /weekly update [week]    refresh mid-week draft (default: current ISO week)\n"
         "  /weekly close [week]     close week anytime (default: current ISO week)\n"
         "  /weekly reopen [week]    reopen a closed week (default: current ISO week)"

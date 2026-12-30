@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import sys
+import threading
 from datetime import date
 from pathlib import Path
 
@@ -446,6 +447,81 @@ def test_ui_prefers_live_tunnel_url(monkeypatch):
     assert "phone" in out.lower()
 
 
+def test_ui_falls_back_to_tailscale_when_cloudflare_unavailable(monkeypatch):
+    s = _load_slash()
+    monkeypatch.setattr(s, "_ui_probe", lambda url: True)
+    monkeypatch.setattr(s, "_ensure_cloudflare_tunnel", lambda: (None, "cloudflared missing"))
+    monkeypatch.setattr(
+        s,
+        "_ui_tailscale_url",
+        lambda: ("http://liaos-mac-mini.tail508345.ts.net:3000", None),
+    )
+    out = s.handle_weekly("ui")
+    assert "http://liaos-mac-mini.tail508345.ts.net:3000" in out
+    assert "Tailscale fallback" in out
+    assert "cloudflared missing" in out
+    assert "http://127.0.0.1:3000" in out
+
+
+def test_ui_reports_unavailable_tailscale_fallback(monkeypatch):
+    s = _load_slash()
+    monkeypatch.setattr(s, "_ui_probe", lambda url: True)
+    monkeypatch.setattr(s, "_ensure_cloudflare_tunnel", lambda: (None, None))
+    monkeypatch.setattr(s, "_ui_tailscale_url", lambda: (None, "Tailscale is not running"))
+    out = s.handle_weekly("ui")
+    assert "Tailscale fallback unavailable: Tailscale is not running" in out
+    assert "http://127.0.0.1:3000" in out
+
+
+def test_tailscale_url_prefers_override(monkeypatch):
+    s = _load_slash()
+    monkeypatch.setenv("WEEKLY_UI_TAILSCALE_URL", "http://mini.example.test:3000/")
+    assert s._ui_tailscale_url() == ("http://mini.example.test:3000", None)
+
+
+def test_tailscale_url_uses_magic_dns_then_ipv4(monkeypatch):
+    s = _load_slash()
+    monkeypatch.delenv("WEEKLY_UI_TAILSCALE_URL", raising=False)
+
+    class FakeResult:
+        returncode = 0
+        stderr = ""
+
+        def __init__(self, payload):
+            import json
+            self.stdout = json.dumps(payload)
+
+    def fake_run(cmd, **kwargs):
+        assert cmd == ["/Applications/Tailscale.app/Contents/MacOS/Tailscale", "status", "--json"]
+        return FakeResult({
+            "BackendState": "Running",
+            "Self": {
+                "Online": True,
+                "DNSName": "mini.tailnet.example.ts.net.",
+                "TailscaleIPs": ["100.64.0.10"],
+            },
+        })
+
+    monkeypatch.setattr(s.Path, "is_file", lambda self: True)
+    monkeypatch.setattr(s.subprocess, "run", fake_run)
+    assert s._ui_tailscale_url() == ("http://mini.tailnet.example.ts.net:3000", None)
+
+
+def test_tailscale_url_rejects_offline_node(monkeypatch):
+    s = _load_slash()
+    monkeypatch.delenv("WEEKLY_UI_TAILSCALE_URL", raising=False)
+
+    class FakeResult:
+        returncode = 0
+        stderr = ""
+        stdout = '{"BackendState":"Stopped"}'
+
+    monkeypatch.setattr(s.Path, "is_file", lambda self: True)
+    monkeypatch.setattr(s.subprocess, "run", lambda *a, **k: FakeResult())
+    assert s._ui_tailscale_url()[0] is None
+    assert "not running" in s._ui_tailscale_url()[1]
+
+
 def test_ui_probes_local_even_when_share_url_is_public(monkeypatch):
     s = _load_slash()
     probed = []
@@ -462,6 +538,20 @@ def test_ui_probes_local_even_when_share_url_is_public(monkeypatch):
     assert "http://example.test:4000" in out
 
 
+def test_tailscale_url_uses_ipv4_when_magic_dns_is_missing(monkeypatch):
+    s = _load_slash()
+    monkeypatch.delenv("WEEKLY_UI_TAILSCALE_URL", raising=False)
+
+    class FakeResult:
+        returncode = 0
+        stderr = ""
+        stdout = '{"BackendState":"Running","Self":{"Online":true,"DNSName":"","TailscaleIPs":["100.64.0.10"]}}'
+
+    monkeypatch.setattr(s.Path, "is_file", lambda self: True)
+    monkeypatch.setattr(s.subprocess, "run", lambda *a, **k: FakeResult())
+    assert s._ui_tailscale_url() == ("http://100.64.0.10:3000", None)
+
+
 def test_ui_starts_dev_server_when_down(tmp_path, monkeypatch):
     """Spawn npm run dev when loopback is down; skip install if node_modules exists.
 
@@ -475,7 +565,7 @@ def test_ui_starts_dev_server_when_down(tmp_path, monkeypatch):
 
     def fake_probe(url):
         calls["probe"] += 1
-        return calls["probe"] > 1
+        return calls["probe"] > 2
 
     def fake_popen(*args, **kwargs):
         calls["popen"] += 1
@@ -484,15 +574,74 @@ def test_ui_starts_dev_server_when_down(tmp_path, monkeypatch):
         return object()
 
     monkeypatch.delenv("WEEKLY_UI_URL", raising=False)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setattr(s, "_ui_dir", lambda: ui)
     monkeypatch.setattr(s, "_ui_probe", fake_probe)
     monkeypatch.setattr(s.subprocess, "Popen", fake_popen)
     monkeypatch.setattr(s.time, "sleep", lambda *_: None)
     monkeypatch.setattr(s, "_ensure_cloudflare_tunnel", lambda: (None, None))
+    monkeypatch.setattr(s, "_ui_tailscale_url", lambda: (None, None))
     out = s.handle_weekly("ui")
     assert calls["popen"] == 1
     assert "http://127.0.0.1:3000" in out
     assert "failed" not in out.lower()
+
+
+def test_ui_concurrent_startup_spawns_only_one_dev_server(tmp_path, monkeypatch):
+    """Prevent simultaneous slash requests from racing to bind the shared port."""
+    s = _load_slash()
+    ui = tmp_path / "ui"
+    (ui / "node_modules").mkdir(parents=True)
+    ready = threading.Event()
+    initial_probes = threading.Barrier(2)
+    probe_count = 0
+    spawn_count = 0
+    probe_lock = threading.Lock()
+    spawn_lock = threading.Lock()
+
+    def fake_probe(url):
+        nonlocal probe_count
+        with probe_lock:
+            probe_count += 1
+            initial = probe_count <= 2
+        if initial:
+            initial_probes.wait(timeout=1)
+            return False
+        return ready.is_set()
+
+    def fake_popen(*args, **kwargs):
+        nonlocal spawn_count
+        with spawn_lock:
+            spawn_count += 1
+        ready.set()
+        return object()
+
+    monkeypatch.delenv("WEEKLY_UI_URL", raising=False)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr(s, "_ui_dir", lambda: ui)
+    monkeypatch.setattr(s, "_ui_probe", fake_probe)
+    monkeypatch.setattr(s.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(s.time, "sleep", lambda *_: None)
+    monkeypatch.setattr(s, "_ensure_cloudflare_tunnel", lambda: (None, None))
+    monkeypatch.setattr(s, "_ui_tailscale_url", lambda: (None, None))
+    results = []
+    start = threading.Barrier(3)
+
+    def invoke_ui():
+        start.wait()
+        results.append(s.handle_weekly("ui"))
+
+    callers = [threading.Thread(target=invoke_ui) for _ in range(2)]
+    for caller in callers:
+        caller.start()
+    start.wait()
+    for caller in callers:
+        caller.join(timeout=2)
+
+    assert all(not caller.is_alive() for caller in callers)
+    assert spawn_count == 1
+    assert len(results) == 2
+    assert all("failed" not in result.lower() for result in results)
 
 
 def test_ui_npm_install_when_node_modules_missing(tmp_path, monkeypatch):
