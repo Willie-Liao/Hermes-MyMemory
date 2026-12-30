@@ -552,6 +552,40 @@ def test_tailscale_url_uses_ipv4_when_magic_dns_is_missing(monkeypatch):
     assert s._ui_tailscale_url() == ("http://100.64.0.10:3000", None)
 
 
+def test_ui_probe_bypasses_configured_proxy_for_loopback(monkeypatch):
+    """Keep a configured outbound proxy from hiding a healthy local UI server."""
+    s = _load_slash()
+    calls = []
+
+    class FakeResponse:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    class FakeOpener:
+        def open(self, request, data=None, timeout=None):
+            calls.append((request.full_url, timeout))
+            return FakeResponse()
+
+    handlers_seen = []
+
+    def fake_build_opener(*handlers):
+        handlers_seen.append(handlers)
+        return FakeOpener()
+
+    monkeypatch.setattr(s.urllib.request, "build_opener", fake_build_opener)
+    assert s._ui_probe("http://127.0.0.1:3000") is True
+    assert calls == [("http://127.0.0.1:3000", s._UI_PROBE_TIMEOUT)]
+    assert len(handlers_seen) == 1
+    assert len(handlers_seen[0]) == 1
+    assert isinstance(handlers_seen[0][0], s.urllib.request.ProxyHandler)
+    assert handlers_seen[0][0].proxies == {}
+
+
 def test_ui_starts_dev_server_when_down(tmp_path, monkeypatch):
     """Spawn npm run dev when loopback is down; skip install if node_modules exists.
 

@@ -274,10 +274,11 @@ def _ui_tailscale_url() -> tuple[str | None, str | None]:
 
 
 def _ui_probe(url: str) -> bool:
-    """Return True if something is already listening at ``url``."""
+    """Bypass configured outbound proxies so local server checks see the listener directly."""
     try:
         req = urllib.request.Request(url, method="GET")
-        with urllib.request.urlopen(req, timeout=_UI_PROBE_TIMEOUT) as resp:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=_UI_PROBE_TIMEOUT) as resp:
             return 200 <= getattr(resp, "status", 200) < 600
     except (urllib.error.URLError, TimeoutError, OSError):
         return False
