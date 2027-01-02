@@ -220,23 +220,32 @@ harmonize_installed_requirements() {
   HERMES_HOME="$HERMES_HOME" MYMEMORY_SKIP_RUNTIME_DEPS=1 "$py" - "$DEST" <<'PY'
 import os
 import sys
+import types
 from pathlib import Path
 
+# Load only the pin rewriter. Importing the full plugin pulls digest/yaml,
+# and the Hermes tools interpreter used at install time may not have yaml yet.
 plugin = Path(sys.argv[1]).resolve()
-home = Path(os.environ["HERMES_HOME"])
-sys.path.insert(0, str(plugin.parent))
-for candidate in (
-    os.environ.get("HERMES_AGENT_ROOT") or "",
-    str(home / "hermes-agent"),
-    "/Applications/Hermes Agent.app/Contents/Resources/agent-payload/hermes-agent",
-    "/usr/local/lib/hermes-agent",
-):
-    if candidate and (Path(candidate) / "agent" / "memory_provider.py").is_file():
-        sys.path.insert(0, candidate)
-        break
-import MyMemory
-
-MyMemory.harmonize_runtime_requirements(plugin / "pyproject.toml")
+pkg = types.ModuleType("MyMemory")
+pkg.__path__ = [str(plugin)]
+pkg.__package__ = "MyMemory"
+pkg.__file__ = str(plugin / "__init__.py")
+sys.modules["MyMemory"] = pkg
+prefetch = types.ModuleType("MyMemory.prefetch_timeout")
+prefetch.apply_external_prefetch_timeout = lambda: None
+sys.modules["MyMemory.prefetch_timeout"] = prefetch
+provider = types.ModuleType("MyMemory.provider")
+provider.MyMemoryProvider = object
+provider._slash_off_loop = lambda *args, **kwargs: None
+sys.modules["MyMemory.provider"] = provider
+code = (plugin / "__init__.py").read_text(encoding="utf-8")
+ns = pkg.__dict__
+ns["__name__"] = "MyMemory"
+ns["__package__"] = "MyMemory"
+ns["__file__"] = str(plugin / "__init__.py")
+ns["__path__"] = [str(plugin)]
+exec(compile(code, str(plugin / "__init__.py"), "exec"), ns)
+pkg.harmonize_runtime_requirements(plugin / "pyproject.toml")
 PY
   echo "ok: harmonized ${DEST}/pyproject.toml to the Hermes lock"
 }
