@@ -28,7 +28,8 @@ if str(_plugins_root) not in sys.path:
     sys.path.insert(0, str(_plugins_root))
 _hermes_agent = _plugins_root.parent / "hermes-agent"
 if _hermes_agent.is_dir() and str(_hermes_agent) not in sys.path:
-    sys.path.insert(0, str(_hermes_agent))
+    # A leftover home checkout must not shadow the running Hermes app.
+    sys.path.append(str(_hermes_agent))
 
 from agent.memory_provider import MemoryProvider
 

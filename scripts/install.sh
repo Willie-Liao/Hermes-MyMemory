@@ -205,6 +205,42 @@ purge_retired_mymemory_harnesses() {
 purge_retired_mymemory_harnesses "$DEST" "$PACK_ROOT"
 echo "installed: plugins/MyMemory"
 
+harmonize_installed_requirements() {
+  # PM reads the installed pyproject during hermes update. Rewrite that copy
+  # to the live or incoming lock before the next union, even when GTE install is skipped.
+  local py=""
+  py="$(resolve_runtime_python || true)"
+  if [[ -z "$py" ]] && command -v python3 >/dev/null 2>&1; then
+    py="$(command -v python3)"
+  fi
+  if [[ -z "$py" || ! -f "${DEST}/pyproject.toml" ]]; then
+    echo "note: skip lock harmonize — no Python or installed pyproject" >&2
+    return 0
+  fi
+  HERMES_HOME="$HERMES_HOME" MYMEMORY_SKIP_RUNTIME_DEPS=1 "$py" - "$DEST" <<'PY'
+import os
+import sys
+from pathlib import Path
+
+plugin = Path(sys.argv[1]).resolve()
+home = Path(os.environ["HERMES_HOME"])
+sys.path.insert(0, str(plugin.parent))
+for candidate in (
+    os.environ.get("HERMES_AGENT_ROOT") or "",
+    str(home / "hermes-agent"),
+    "/Applications/Hermes Agent.app/Contents/Resources/agent-payload/hermes-agent",
+    "/usr/local/lib/hermes-agent",
+):
+    if candidate and (Path(candidate) / "agent" / "memory_provider.py").is_file():
+        sys.path.insert(0, candidate)
+        break
+import MyMemory
+
+MyMemory.harmonize_runtime_requirements(plugin / "pyproject.toml")
+PY
+  echo "ok: harmonized ${DEST}/pyproject.toml to the Hermes lock"
+}
+
 install_memory_health_skill() {
   # Hermes loads skills from $HERMES_HOME/skills, not from the plugin tree.
   local src="$PACK_ROOT/skills/memory-health-once/SKILL.md"
@@ -341,11 +377,12 @@ ensure_gte_int8() {
 }
 echo ""
 echo "MyMemory runtime (pyproject.toml)…"
+harmonize_installed_requirements
 if RUNTIME_PY="$(resolve_runtime_python)"; then
   export HERMES_PYTHON="$RUNTIME_PY"
   if [[ "${MYMEMORY_SKIP_GTE:-}" != "1" ]]; then
     # openai: worker oneshot imports it lazily. ruamel.yaml: Hermes hermes_yaml imports it.
-    pyproject="${PACK_ROOT}/pyproject.toml"
+    pyproject="${DEST}/pyproject.toml"
     read_specs() {
       # bash 3.2 has no mapfile. One spec per line, including environment markers.
       local key="$1"

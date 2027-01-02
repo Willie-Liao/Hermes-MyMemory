@@ -1,24 +1,23 @@
 [project]
 name = "hermes-plugin-mymemory"
-version = "1.5.5"
+version = "1.5.7"
 requires-python = ">=3.11"
 # Gateway runtime. Recall, the 01:00 cache, monthly guidance,
 # and the digest Phase-2 gate share one GTE int8 session.
-# Opt-in worker wire: a dry-run against the Hermes venv (2026-11-07) left
-# openai 2.24.0 and pydantic 2.13.4 in place.
+# Pins follow the Hermes 1.1.3 core lock. install.sh and plugin load
+# rewrite them again whenever that lock changes, so a Hermes update
+# cannot disable MyMemory for an unsatisfiable union.
 dependencies = [
-    "onnxruntime",
-    "tokenizers",
-    "numpy",
-    "pyyaml",
-    "openai",
-    "ruamel.yaml",
-    "json5>=0.9",
-    # 1.106.2 is the last release whose core requirement is still boto3>=1.43.1,<2.0.
-    # 1.106.3+ and 1.108.x require boto3>=1.43.117, and Hermes bedrock locks
-    # boto3==1.43.115 through v0.23.0. A higher pin fails the workspace resolve,
-    # and hermes update then disables the plugin.
-    "litellm==1.106.2",
+    "onnxruntime==1.32.0",
+    "tokenizers==0.23.3",
+    "numpy==2.5.5",
+    "pyyaml==6.0.4",
+    "openai==2.54.0",
+    "ruamel.yaml==0.18.16",
+    "json5==0.18.0",
+    # Plugin-only. 1.116.0 still accepts Hermes boto3==1.44.23, openai==2.54.0,
+    # and pydantic==2.14.4. Harmonize raises this pin when a newer release fits.
+    "litellm==1.116.0",
 ]
 
 [dependency-groups]

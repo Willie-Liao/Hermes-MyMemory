@@ -31,6 +31,70 @@ def _load_bridge_module():
     return module
 
 
+def test_bridge_adds_hermes_agent_to_sys_path(tmp_path, monkeypatch):
+    """Loading digest bridge with HERMES_HOME set must put hermes-agent on sys.path."""
+    hermes_home = tmp_path / "hermes_home"
+    agent_root = hermes_home / "hermes-agent"
+    gateway_pkg = agent_root / "gateway"
+    gateway_pkg.mkdir(parents=True)
+    (gateway_pkg / "__init__.py").write_text(
+        'STUB_MARKER = "digest-bridge-path-test"\n',
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+    sys.modules.pop("gateway", None)
+    sys.path[:] = [p for p in sys.path if Path(p).name != "hermes-agent"]
+
+    _load_bridge_module()
+
+    import gateway  # noqa: PLC0415 — must resolve via bridge bootstrap
+
+    assert gateway.STUB_MARKER == "digest-bridge-path-test"
+    assert str(agent_root) in sys.path
+
+    sys.modules.pop("gateway", None)
+    if str(agent_root) in sys.path:
+        sys.path.remove(str(agent_root))
+
+
+def test_bridge_keeps_running_hermes_ahead_of_leftover_checkout(tmp_path, monkeypatch):
+    """A leftover home checkout must not jump in front of the Hermes tree already imported."""
+    hermes_home = tmp_path / "hermes_home"
+    agent_root = hermes_home / "hermes-agent"
+    gateway_pkg = agent_root / "gateway"
+    gateway_pkg.mkdir(parents=True)
+    (gateway_pkg / "__init__.py").write_text(
+        'STUB_MARKER = "leftover-should-not-win"\n',
+        encoding="utf-8",
+    )
+    running = tmp_path / "running-hermes"
+    running.mkdir()
+    (running / "gateway").mkdir()
+    (running / "gateway" / "__init__.py").write_text(
+        'STUB_MARKER = "running-hermes"\n',
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+    sys.modules.pop("gateway", None)
+    sys.path[:] = [p for p in sys.path if Path(p).name != "hermes-agent"]
+    sys.path.insert(0, str(running))
+
+    _load_bridge_module()
+
+    import gateway  # noqa: PLC0415 — running tree must stay first
+
+    assert gateway.STUB_MARKER == "running-hermes"
+    assert str(agent_root) in sys.path
+    assert sys.path.index(str(running)) < sys.path.index(str(agent_root))
+
+    sys.modules.pop("gateway", None)
+    for path_str in (str(agent_root), str(running)):
+        if path_str in sys.path:
+            sys.path.remove(path_str)
+
+
 def test_bridge_unknown_op():
     proc = _run_bridge(json.dumps({"op": "nope", "args": {}}))
     assert proc.returncode == 0

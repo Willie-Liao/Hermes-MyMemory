@@ -204,21 +204,169 @@ def test_json5_missing_is_installed_from_real_requirements(monkeypatch, tmp_path
 
     assert len(calls) == 1
     cmd = calls[0]
-    assert cmd == [sys.executable, "-m", "pip", "install", "json5>=0.9"]
+    assert cmd == [sys.executable, "-m", "pip", "install", "json5==0.18.0"]
     assert len(spawned) == 1
     notice = json.loads(_notice_path(tmp_path).read_text(encoding="utf-8"))
     assert notice["missing"] == ["json5"]
 
 
-def test_litellm_is_a_pinned_requirement():
-    """The pin must resolve beside Hermes bedrock's boto3==1.43.115, or hermes update disables the plugin."""
+def _write_core_lock(home: Path, pins: dict[str, str]) -> Path:
+    """Give harmonize a core Hermes lock that does not already include plugin-only pins."""
+    lock = home / "hermes-agent" / "uv.lock"
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    blocks = ["version = 1", ""]
+    for name, version in pins.items():
+        blocks.extend(
+            [
+                "[[package]]",
+                f'name = "{name}"',
+                f'version = "{version}"',
+                "",
+            ]
+        )
+    lock.write_text("\n".join(blocks), encoding="utf-8")
+    return lock
+
+
+def _read_dep_specs(path: Path) -> list[str]:
+    data = tomllib.loads(path.read_text(encoding="utf-8"))
+    return [spec for spec in data["project"]["dependencies"] if isinstance(spec, str)]
+
+
+def test_harmonize_caps_and_raises_shared_lock_pins(monkeypatch, tmp_path):
+    """A shared package must follow the Hermes lock, whether MyMemory asked for more or less.
+
+    Unpinned and higher specs make PM disable the plugin. A lower pin leaves MyMemory
+    behind the versions Hermes already resolved.
+    """
+    _allow_install(monkeypatch)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    _write_core_lock(tmp_path, {"openai": "2.54.0"})
+    body = (
+        "[project]\n"
+        "dependencies = [\n"
+        '    "openai",\n'
+        '    "openai>=3",\n'
+        '    "openai==2.40.0",\n'
+        "]\n"
+    )
+    _point_requirements(monkeypatch, tmp_path, body)
+    _distribution(monkeypatch, set())
+
+    def fail_run(*_args, **_kwargs):
+        raise AssertionError("pip must not run when rewritten pins are already installed")
+
+    monkeypatch.setattr(MyMemory.subprocess, "run", fail_run)
+    MyMemory.ensure_runtime_deps(background=False)
+    specs = _read_dep_specs(MyMemory._REQUIREMENTS_FILE)
+    assert specs == ["openai==2.54.0", "openai==2.54.0", "openai==2.54.0"]
+
+
+def test_plugin_only_litellm_uses_newest_lock_compatible(monkeypatch, tmp_path):
+    """Plugin-only packages should rise to the newest release that still fits the Hermes lock.
+
+    The old boto3==1.43.115 pin is stale; a newer litellm that accepts the live boto3
+    must not stay frozen at 1.106.2.
+    """
+    _allow_install(monkeypatch)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    _write_core_lock(
+        tmp_path,
+        {"boto3": "1.44.23", "openai": "2.54.0", "pydantic": "2.14.4"},
+    )
+    body = '[project]\ndependencies = [\n    "litellm==1.106.2",\n]\n'
+    _point_requirements(monkeypatch, tmp_path, body)
+    _distribution(monkeypatch, set())
+
+    def fake_metadata(name: str):
+        assert name == "litellm"
+        return [
+            {
+                "version": "1.200.0",
+                "requires_dist": ["boto3>=9", "openai>=2.20.0", "pydantic>=2.11.0"],
+            },
+            {
+                "version": "1.116.0",
+                "requires_dist": [
+                    "boto3<2.0,>=1.43.117",
+                    "openai<4.0.0,>=2.20.0",
+                    "pydantic<3.0.0,>=2.12.0",
+                ],
+            },
+            {
+                "version": "1.106.2",
+                "requires_dist": ["boto3>=1.43.1,<2.0"],
+            },
+        ]
+
+    monkeypatch.setattr(
+        MyMemory, "_plugin_only_release_metadata", fake_metadata, raising=False
+    )
+
+    def fail_run(*_args, **_kwargs):
+        raise AssertionError("pip must not run when rewritten pins are already installed")
+
+    monkeypatch.setattr(MyMemory.subprocess, "run", fail_run)
+    MyMemory.ensure_runtime_deps(background=False)
+    assert _read_dep_specs(MyMemory._REQUIREMENTS_FILE) == ["litellm==1.116.0"]
+
+
+def test_ensure_runtime_deps_reinstalls_on_version_mismatch(monkeypatch, tmp_path):
+    """A present package at the wrong version is still a miss, or PM keeps the stale wheel."""
+    _allow_install(monkeypatch)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    _write_core_lock(tmp_path, {"openai": "2.54.0"})
+    _point_requirements(
+        monkeypatch, tmp_path, '[project]\ndependencies = [\n    "openai==2.40.0",\n]\n'
+    )
+    _pip_present(monkeypatch)
+
+    class _Dist:
+        version = "2.40.0"
+
+    calls: list[list[str]] = []
+    installed = {"version": "2.40.0"}
+
+    def distribution_after(name):
+        if name == "openai":
+            dist = _Dist()
+            dist.version = installed["version"]
+            return dist
+        raise MyMemory.importlib.metadata.PackageNotFoundError(name)
+
+    monkeypatch.setattr(MyMemory.importlib.metadata, "distribution", distribution_after)
+
+    def fake_run(cmd, **_kwargs):
+        calls.append(list(cmd))
+        installed["version"] = "2.54.0"
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(MyMemory.subprocess, "run", fake_run)
+    monkeypatch.setattr(MyMemory.subprocess, "Popen", lambda *_a, **_k: object())
+    monkeypatch.setattr(
+        MyMemory.shutil, "which", lambda name: "/usr/bin/hermes" if name == "hermes" else None
+    )
+    clock = __import__("MyMemory.weekly.weekly_clock", fromlist=["send_weekly_brief_weixin"])
+    monkeypatch.setattr(clock, "send_weekly_brief_weixin", lambda text: {"outcome": "sent"})
+    MyMemory.ensure_runtime_deps(background=False)
+    assert calls == [[sys.executable, "-m", "pip", "install", "openai==2.54.0"]]
+
+
+def test_runtime_requirements_are_exact_lock_pins():
+    """A fresh clone must already match the Hermes lock, or the first PM union can disable MyMemory."""
     data = tomllib.loads((_HERE / "pyproject.toml").read_text(encoding="utf-8"))
-    pins = [
-        spec
-        for spec in data["project"]["dependencies"]
-        if isinstance(spec, str) and spec.startswith("litellm==")
+    specs = [spec for spec in data["project"]["dependencies"] if isinstance(spec, str)]
+    assert specs == [
+        "onnxruntime==1.32.0",
+        "tokenizers==0.23.3",
+        "numpy==2.5.5",
+        "pyyaml==6.0.4",
+        "openai==2.54.0",
+        "ruamel.yaml==0.18.16",
+        "json5==0.18.0",
+        "litellm==1.116.0",
     ]
-    assert pins == ["litellm==1.106.2"]
+    assert data["project"]["version"] == "1.5.7"
 
 
 def test_background_install_returns_before_pip_finishes(monkeypatch, tmp_path):

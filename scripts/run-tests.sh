@@ -18,6 +18,7 @@ resolve_agent_root() {
   for candidate in \
     "${HERMES_HOME}/hermes-agent" \
     "${HOME}/.hermes/hermes-agent" \
+    "/Applications/Hermes Agent.app/Contents/Resources/agent-payload/hermes-agent" \
     "/usr/local/lib/hermes-agent"
   do
     if [[ -f "${candidate}/agent/memory_provider.py" ]]; then

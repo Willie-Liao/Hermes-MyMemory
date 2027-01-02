@@ -25,7 +25,7 @@ Non-TTY installs (CI, `git clone && ./scripts/install.sh`) behave like option 1.
 
 `install.sh` installs Channel 4 automatically:
 
-1. `onnxruntime`, `tokenizers`, `numpy` into the Hermes interpreter (not PyTorch).
+1. `onnxruntime`, `tokenizers`, `numpy` into the Hermes interpreter (not PyTorch). Runtime pins in `pyproject.toml` follow the Hermes lock: shared packages take the lock version, and plugin-only packages take the newest release that still resolves with that lock.
 2. GTE int8 ONNX + tokenizer into `~/.cache/mymemory/gte-multilingual-base-int8/` (downloads ~200 MB from the `gte-int8-v1` GitHub Release if missing).
 
 Override the bundle with `MYMEMORY_GTE_BUNDLE_URL` or a local file via `MYMEMORY_GTE_ONNX`. Smoke (expects 768):

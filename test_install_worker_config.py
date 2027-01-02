@@ -112,6 +112,44 @@ def test_install_drops_cursor_tree_and_dated_test_files(tmp_path: Path):
     assert "def _encode_unique" in gate.read_text(encoding="utf-8")
 
 
+def test_install_writes_lock_pins(tmp_path: Path):
+    """Install must rewrite the gateway pyproject to the Hermes lock before PM reads it.
+
+    MYMEMORY_SKIP_GTE skips wheel install in this suite, but the pin rewrite still
+    has to land or the next hermes update can disable MyMemory.
+    """
+    home = tmp_path / "hermes"
+    lock = home / "hermes-agent" / "uv.lock"
+    lock.parent.mkdir(parents=True)
+    lock.write_text(
+        "\n".join(
+            [
+                "version = 1",
+                "",
+                "[[package]]",
+                'name = "openai"',
+                'version = "2.54.0"',
+                "",
+                "[[package]]",
+                'name = "tokenizers"',
+                'version = "0.23.3"',
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "bin").mkdir(exist_ok=True)
+    hermes = _stub_hermes(tmp_path / "bin")
+    proc = _run_install(home, hermes, ["--skip-config"])
+    combined = proc.stdout + proc.stderr
+    assert proc.returncode == 0, combined
+    specs = (home / "plugins" / "MyMemory" / "pyproject.toml").read_text(encoding="utf-8")
+    assert "openai==2.54.0" in specs
+    assert "tokenizers==0.23.3" in specs
+    assert '"openai"' not in specs
+    assert '"tokenizers"' not in specs
+
+
 def test_worker_from_chat_pins_lanes_and_keeps_chat_model(tmp_path: Path):
     home = tmp_path / "hermes"
     home.mkdir()

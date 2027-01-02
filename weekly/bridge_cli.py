@@ -20,7 +20,11 @@ if str(_plugins_root) not in sys.path:
 
 
 def _ensure_hermes_agent_path() -> None:
-    """Put hermes-agent on sys.path so bare python can import gateway, etc."""
+    """Put a leftover home checkout last so bare python can still import Hermes.
+
+    insert(0) let an old $HERMES_HOME/hermes-agent shadow the running app and
+    bring back the unavailable badge after a Hermes upgrade.
+    """
     home = os.environ.get("HERMES_HOME")
     agent_root = (
         Path(home) / "hermes-agent"
@@ -31,7 +35,7 @@ def _ensure_hermes_agent_path() -> None:
         return
     path_str = str(agent_root)
     if path_str not in sys.path:
-        sys.path.insert(0, path_str)
+        sys.path.append(path_str)
 
 
 _ensure_hermes_agent_path()

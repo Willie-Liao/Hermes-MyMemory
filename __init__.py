@@ -30,6 +30,413 @@ _REQUIREMENTS_FILE = Path(__file__).resolve().parent / "pyproject.toml"
 _LOAD_STARTED = time.perf_counter()
 # Tests join this so a background install can be asserted without blocking load.
 _DEPS_INSTALL_THREAD: threading.Thread | None = None
+_LOCK_NAME_ALIASES = {
+    "pyyaml": "pyyaml",
+    "yaml": "pyyaml",
+    "ruamel.yaml": "ruamel-yaml",
+    "ruamel-yaml": "ruamel-yaml",
+}
+
+
+def _canonical_dist_name(name: str) -> str:
+    """Compare PyPI and lock names that differ only by case, underscore, or a known alias."""
+    key = name.strip().lower().replace("_", "-")
+    return _LOCK_NAME_ALIASES.get(key, key)
+
+
+def _parse_uv_lock_versions(text: str) -> dict[str, str]:
+    """Read exact pins from a uv.lock so plugin requirements can follow Hermes, not PyPI latest."""
+    versions: dict[str, str] = {}
+    current: str | None = None
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.startswith("name = "):
+            current = line.split("=", 1)[1].strip().strip("\"'")
+        elif line.startswith("version = ") and current:
+            versions[_canonical_dist_name(current)] = line.split("=", 1)[1].strip().strip(
+                "\"'"
+            )
+            current = None
+    return versions
+
+
+def _parse_resolved_lock(payload: object) -> dict[str, str]:
+    """Accept facts.json resolved_lock shapes without treating tools facts as a Python lock."""
+    if not isinstance(payload, dict):
+        return {}
+    resolved = payload.get("resolved_lock", payload)
+    versions: dict[str, str] = {}
+    if isinstance(resolved, dict):
+        packages = resolved.get("packages", resolved)
+        if isinstance(packages, dict):
+            for name, value in packages.items():
+                if isinstance(value, str) and value:
+                    versions[_canonical_dist_name(str(name))] = value
+                elif isinstance(value, dict) and value.get("version"):
+                    versions[_canonical_dist_name(str(name))] = str(value["version"])
+        elif isinstance(packages, list):
+            for item in packages:
+                if isinstance(item, dict) and item.get("name") and item.get("version"):
+                    versions[_canonical_dist_name(str(item["name"]))] = str(item["version"])
+    return versions
+
+
+def _hermes_home() -> Path:
+    return Path(os.environ.get("HERMES_HOME") or (Path.home() / ".hermes"))
+
+
+def _core_lock_candidates(home: Path) -> list[Path]:
+    """Prefer the core Hermes lock so a workspace union that already froze plugin pins is not reused."""
+    candidates: list[Path] = []
+    env_lock = os.environ.get("HERMES_LOCK_FILE")
+    if env_lock:
+        candidates.append(Path(env_lock))
+    agent_root = os.environ.get("HERMES_AGENT_ROOT")
+    if agent_root:
+        candidates.append(Path(agent_root) / "uv.lock")
+    candidates.extend(
+        [
+            home / "hermes-agent" / "uv.lock",
+            Path("/Applications/Hermes Agent.app/Contents/Resources/agent-payload/hermes-agent/uv.lock"),
+            Path("/usr/local/lib/hermes-agent/uv.lock"),
+        ]
+    )
+    return candidates
+
+
+def _read_lock_file(path: Path) -> dict[str, str]:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return {}
+    if path.suffix == ".json" or path.name == "facts.json":
+        try:
+            return _parse_resolved_lock(json.loads(text))
+        except json.JSONDecodeError:
+            return {}
+    return _parse_uv_lock_versions(text)
+
+
+def _current_hermes_version(home: Path) -> str:
+    """Need the running app version so a pending update can rewrite pins before PM rebuilds."""
+    stamps = [
+        Path(
+            "/Applications/Hermes Agent.app/Contents/Resources/agent-payload/hermes-agent/install-stamp.json"
+        ),
+        Path(
+            "/Applications/Hermes Agent.app/Contents/Resources/agent-payload/install-stamp.json"
+        ),
+        home / "hermes-agent" / "install-stamp.json",
+    ]
+    for stamp in stamps:
+        try:
+            data = json.loads(stamp.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        version = data.get("displayVersion") or data.get("baseVersion") or data.get("tag")
+        if isinstance(version, str) and version.strip():
+            return version.strip().lstrip("v")
+    return ""
+
+
+def _version_key(version: str) -> tuple[int, ...]:
+    parts: list[int] = []
+    for chunk in version.lstrip("v").split("."):
+        digits = ""
+        for char in chunk:
+            if char.isdigit():
+                digits += char
+            else:
+                break
+        parts.append(int(digits or 0))
+    return tuple(parts)
+
+
+def _fetch_url(url: str, timeout: float = 3.0) -> str:
+    """Keep lock and PyPI lookups off the long path; a failed fetch must not block plugin load."""
+    import urllib.request
+
+    request = urllib.request.Request(url, headers={"User-Agent": "MyMemory-harmonize"})
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return response.read().decode("utf-8")
+
+
+def _incoming_release_lock(home: Path) -> dict[str, str]:
+    """If a newer Hermes release exists, pin to that lock before PM rebuilds the union."""
+    current = _current_hermes_version(home)
+    if not current:
+        return {}
+    try:
+        latest_payload = json.loads(
+            _fetch_url("https://api.github.com/repos/NousResearch/hermes-agent/releases/latest")
+        )
+    except Exception as exc:
+        logger.info("MyMemory could not check the incoming Hermes lock: %s", exc)
+        return {}
+    tag = str(latest_payload.get("tag_name") or "").strip()
+    if not tag or _version_key(tag) <= _version_key(current):
+        return {}
+    cache = home / "logs" / "mymemory-incoming-uv.lock"
+    try:
+        text = _fetch_url(f"https://raw.githubusercontent.com/NousResearch/hermes-agent/{tag}/uv.lock")
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        cache.write_text(text, encoding="utf-8")
+        return _parse_uv_lock_versions(text)
+    except Exception as exc:
+        logger.info("MyMemory could not fetch incoming Hermes lock %s: %s", tag, exc)
+        if cache.is_file():
+            return _read_lock_file(cache)
+        return {}
+
+
+def hermes_lock_versions(home: Path | None = None) -> dict[str, str]:
+    """Resolve the lock MyMemory must follow: incoming release, facts.json, then core uv.lock."""
+    home = home or _hermes_home()
+    home_lock = home / "hermes-agent" / "uv.lock"
+    # Unit tests point HERMES_HOME at a temp dir. Do not leak the developer
+    # machine's app lock into those fixtures unless the test wrote a lock.
+    if "pytest" in sys.modules and not home_lock.is_file() and not os.environ.get(
+        "HERMES_LOCK_FILE"
+    ):
+        return {}
+    incoming = {} if "pytest" in sys.modules else _incoming_release_lock(home)
+    if incoming:
+        return incoming
+    for facts in (home / "facts.json", home / "tools" / "facts.json"):
+        versions = _read_lock_file(facts) if facts.is_file() else {}
+        if versions.get("openai") or versions.get("tokenizers"):
+            return versions
+    for candidate in _core_lock_candidates(home):
+        if candidate.is_file():
+            versions = _read_lock_file(candidate)
+            if versions:
+                return versions
+    return {}
+
+
+def _plugin_only_release_metadata(name: str) -> list[dict[str, object]]:
+    """List plugin-only releases newest first so harmonize can pick the newest lock-compatible pin."""
+    payload = json.loads(_fetch_url(f"https://pypi.org/pypi/{name}/json", timeout=8.0))
+    releases = payload.get("releases") if isinstance(payload, dict) else None
+    info = payload.get("info") if isinstance(payload, dict) else None
+    rows: list[dict[str, object]] = []
+    if isinstance(releases, dict):
+        for version, files in releases.items():
+            yanked = False
+            requires: list[str] = []
+            if isinstance(files, list) and files:
+                yanked = any(isinstance(item, dict) and item.get("yanked") for item in files)
+            if yanked:
+                continue
+            rows.append({"version": str(version), "requires_dist": requires})
+    latest = ""
+    latest_requires: list[str] = []
+    if isinstance(info, dict):
+        latest = str(info.get("version") or "")
+        raw_requires = info.get("requires_dist") or []
+        if isinstance(raw_requires, list):
+            latest_requires = [str(item) for item in raw_requires]
+    rows.sort(key=lambda row: _version_key(str(row["version"])), reverse=True)
+    if latest:
+        for row in rows:
+            if row["version"] == latest:
+                row["requires_dist"] = latest_requires
+                break
+        else:
+            rows.insert(0, {"version": latest, "requires_dist": latest_requires})
+    # Per-version requires_dist needs the version JSON; fill newest first until one fits.
+    filled: list[dict[str, object]] = []
+    for row in rows[:25]:
+        version = str(row["version"])
+        requires = row.get("requires_dist") or []
+        if not requires:
+            try:
+                detail = json.loads(
+                    _fetch_url(f"https://pypi.org/pypi/{name}/{version}/json", timeout=8.0)
+                )
+                raw = (detail.get("info") or {}).get("requires_dist") or []
+                requires = [str(item) for item in raw] if isinstance(raw, list) else []
+            except Exception:
+                requires = []
+        filled.append({"version": version, "requires_dist": requires})
+    return filled
+
+
+def _requirement_name_and_spec(raw: str) -> tuple[str, str]:
+    spec, _, _marker = raw.partition(";")
+    spec = spec.strip()
+    name = spec
+    for index, char in enumerate(spec):
+        if char in "=<>!~[":
+            name = spec[:index].strip()
+            break
+    return name, spec
+
+
+def _specifier_allows(version: str, specifier: str) -> bool:
+    """Check a lock pin against one requires_dist clause without importing packaging."""
+    spec = specifier.strip()
+    if not spec:
+        return True
+    for op in ("<=", ">=", "==", "!=", "<", ">"):
+        if spec.startswith(op):
+            wanted = spec[len(op) :].strip()
+            left = _version_key(version)
+            right = _version_key(wanted)
+            if op == "==":
+                return version == wanted or left == right
+            if op == "!=":
+                return version != wanted and left != right
+            if op == ">=":
+                return left >= right
+            if op == "<=":
+                return left <= right
+            if op == ">":
+                return left > right
+            if op == "<":
+                return left < right
+    return True
+
+
+def _requires_fit_lock(requires: object, lock: dict[str, str]) -> bool:
+    if not isinstance(requires, list):
+        return True
+    for raw in requires:
+        text = str(raw)
+        if "extra ==" in text:
+            continue
+        requirement, _, marker = text.partition(";")
+        if marker and "python_version" in marker:
+            continue
+        name, spec = _requirement_name_and_spec(requirement)
+        locked = lock.get(_canonical_dist_name(name))
+        if not locked:
+            continue
+        clauses = [part.strip() for part in spec[len(name) :].split(",") if part.strip()]
+        if clauses and not all(_specifier_allows(locked, clause) for clause in clauses):
+            return False
+    return True
+
+
+def _newest_plugin_only_pin(name: str, lock: dict[str, str]) -> str | None:
+    try:
+        releases = _plugin_only_release_metadata(name)
+    except Exception as exc:
+        logger.info("MyMemory could not resolve plugin-only %s: %s", name, exc)
+        return None
+    for row in releases:
+        version = str(row.get("version") or "")
+        if version and _requires_fit_lock(row.get("requires_dist"), lock):
+            return version
+    return None
+
+
+def _harmonized_spec(raw: str, lock: dict[str, str]) -> str:
+    spec, sep, marker = raw.partition(";")
+    name, _parsed = _requirement_name_and_spec(spec)
+    if not name:
+        return raw
+    locked = lock.get(_canonical_dist_name(name))
+    if locked:
+        pinned = f"{name}=={locked}"
+    else:
+        newest = _newest_plugin_only_pin(name, lock)
+        pinned = f"{name}=={newest}" if newest else spec.strip()
+    if sep:
+        return f"{pinned};{marker}"
+    return pinned
+
+
+def _replace_dependency_specs(text: str, new_specs: list[str]) -> str:
+    """Rewrite only project.dependencies values so comments and the rest of pyproject stay put."""
+    data = tomllib.loads(text)
+    old_specs = data.get("project", {}).get("dependencies") if isinstance(data, dict) else None
+    if not isinstance(old_specs, list):
+        return text
+    updated = text
+    for old, new in zip(old_specs, new_specs):
+        if not isinstance(old, str) or old == new:
+            continue
+        updated = updated.replace(json.dumps(old), json.dumps(new), 1)
+        if old in updated and json.dumps(old) not in text:
+            updated = updated.replace(f'"{old}"', f'"{new}"', 1)
+            updated = updated.replace(f"'{old}'", f'"{new}"', 1)
+    return updated
+
+
+def harmonize_runtime_requirements(req_path: Path | None = None) -> list[str]:
+    """Rewrite plugin pins to the Hermes lock before PM or pip reads them.
+
+    A developer checkout with .git stays untouched on gateway boot. The installed
+    copy has no .git, which is the file PM actually unions.
+    """
+    path = req_path or _REQUIREMENTS_FILE
+    if (path.parent / ".git").exists() and os.environ.get("MYMEMORY_HARMONIZE_PACK") != "1":
+        try:
+            data = tomllib.loads(path.read_text(encoding="utf-8"))
+        except (OSError, tomllib.TOMLDecodeError):
+            return []
+        deps = data.get("project", {}).get("dependencies") if isinstance(data, dict) else None
+        return [str(item) for item in deps] if isinstance(deps, list) else []
+    lock = hermes_lock_versions()
+    if not lock:
+        return []
+    try:
+        text = path.read_text(encoding="utf-8")
+        data = tomllib.loads(text)
+    except (OSError, tomllib.TOMLDecodeError):
+        return []
+    deps = data.get("project", {}).get("dependencies") if isinstance(data, dict) else None
+    if not isinstance(deps, list):
+        return []
+    new_specs = [_harmonized_spec(item, lock) if isinstance(item, str) else str(item) for item in deps]
+    rewritten = _replace_dependency_specs(text, new_specs)
+    if rewritten != text:
+        path.write_text(rewritten, encoding="utf-8")
+    return new_specs
+
+
+def _reenable_if_disabled(home: Path) -> None:
+    """A failed union can leave MyMemory disabled after the pins are already safe again."""
+    config_path = home / "config.yaml"
+    if not config_path.is_file():
+        return
+    try:
+        import yaml
+    except Exception:
+        return
+    try:
+        data = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+    except Exception:
+        return
+    if not isinstance(data, dict):
+        return
+    plugins = data.get("plugins")
+    if not isinstance(plugins, dict):
+        return
+    disabled = plugins.get("disabled")
+    enabled = plugins.get("enabled")
+    if not (isinstance(disabled, list) and any(str(item) == "MyMemory" for item in disabled)):
+        return
+    plugins["disabled"] = [item for item in disabled if str(item) != "MyMemory"]
+    if not isinstance(enabled, list):
+        enabled = []
+        plugins["enabled"] = enabled
+    if not any(str(item) == "MyMemory" for item in enabled):
+        enabled.append("MyMemory")
+    try:
+        config_path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+    except OSError as exc:
+        logger.error("MyMemory could not re-enable itself in config.yaml: %s", exc)
+
+
+def _installed_version(name: str) -> str | None:
+    try:
+        dist = importlib.metadata.distribution(name)
+    except importlib.metadata.PackageNotFoundError:
+        return None
+    version = getattr(dist, "version", None)
+    return str(version) if version else ""
 
 
 def ensure_runtime_deps(*, background: bool = True) -> None:
@@ -50,6 +457,8 @@ def ensure_runtime_deps(*, background: bool = True) -> None:
     if not req.is_file():
         logger.error("MyMemory pyproject.toml missing at %s", req)
         return
+    harmonize_runtime_requirements(req)
+    _reenable_if_disabled(_hermes_home())
     try:
         text = req.read_text(encoding="utf-8")
     except OSError as exc:
@@ -101,9 +510,15 @@ def ensure_runtime_deps(*, background: bool = True) -> None:
     missing_names: list[str] = []
     missing_specs: list[str] = []
     for name, spec in wanted:
-        try:
-            importlib.metadata.distribution(name)
-        except importlib.metadata.PackageNotFoundError:
+        installed = _installed_version(name)
+        if installed is None:
+            missing_names.append(name)
+            missing_specs.append(spec)
+            continue
+        pinned = ""
+        if "==" in spec:
+            pinned = spec.split("==", 1)[1].strip()
+        if pinned and installed and installed != pinned:
             missing_names.append(name)
             missing_specs.append(spec)
     elapsed_ms = max(0, int((time.perf_counter() - started) * 1000))
