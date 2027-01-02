@@ -366,7 +366,83 @@ def test_runtime_requirements_are_exact_lock_pins():
         "json5==0.18.0",
         "litellm==1.116.0",
     ]
-    assert data["project"]["version"] == "1.5.7"
+    assert data["project"]["version"] == "1.5.8"
+
+
+def test_second_background_load_does_not_overlap_harmonize(monkeypatch, tmp_path):
+    """Hermes imports MyMemory twice, so two loads must not rewrite pins at once."""
+    _allow_install(monkeypatch)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    _point_requirements(monkeypatch, tmp_path)
+    _distribution(monkeypatch, set())
+    started = threading.Event()
+    release = threading.Event()
+    in_harmonize = 0
+    max_in_harmonize = 0
+    guard = threading.Lock()
+
+    def slow_harmonize(req_path=None):
+        nonlocal in_harmonize, max_in_harmonize
+        with guard:
+            in_harmonize += 1
+            max_in_harmonize = max(max_in_harmonize, in_harmonize)
+        started.set()
+        assert release.wait(5)
+        with guard:
+            in_harmonize -= 1
+        return []
+
+    monkeypatch.setattr(MyMemory, "harmonize_runtime_requirements", slow_harmonize)
+
+    MyMemory.ensure_runtime_deps(background=True)
+    assert started.wait(2)
+    MyMemory.ensure_runtime_deps(background=True)
+    time.sleep(0.1)
+    assert max_in_harmonize == 1
+    release.set()
+    thread = MyMemory._DEPS_INSTALL_THREAD
+    assert thread is not None
+    thread.join(5)
+    assert not thread.is_alive()
+
+
+def test_background_load_returns_before_harmonize_network(monkeypatch, tmp_path):
+    """GitHub and PyPI pin lookups must not spend Hermes's 10s plugin-load cap.
+
+    install.sh still harmonizes in the foreground. Gateway load has to return
+    while that walk is still running, the same way pip already stays off import.
+    """
+    _allow_install(monkeypatch)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    _point_requirements(monkeypatch, tmp_path)
+    _distribution(monkeypatch, set())
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_harmonize(req_path=None):
+        started.set()
+        assert release.wait(5)
+        return []
+
+    monkeypatch.setattr(MyMemory, "harmonize_runtime_requirements", slow_harmonize)
+
+    def fail_run(*_args, **_kwargs):
+        raise AssertionError("pip must not run when runtime imports succeed")
+
+    monkeypatch.setattr(MyMemory.subprocess, "run", fail_run)
+
+    began = time.perf_counter()
+    MyMemory.ensure_runtime_deps(background=True)
+    elapsed = time.perf_counter() - began
+    assert elapsed < 0.5
+    assert started.wait(2)
+    release.set()
+    thread = MyMemory._DEPS_INSTALL_THREAD
+    assert thread is not None
+    assert thread.name == "mymemory-runtime-deps"
+    assert thread.daemon is True
+    thread.join(5)
+    assert not thread.is_alive()
 
 
 def test_background_install_returns_before_pip_finishes(monkeypatch, tmp_path):

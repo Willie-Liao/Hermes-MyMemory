@@ -59,6 +59,11 @@ def test_install_drops_cursor_tree_and_dated_test_files(tmp_path: Path):
     retired_module = plugin / "digest" / "span_weekly.py"
     release_note = plugin / "RELEASE_NOTES_1.2.6.md"
     calendar = plugin / ".cursor" / "skills" / "real-llm-test" / "assets" / "daily" / "2026-07-11.md"
+    leftover_modules = (
+        plugin / "weekly" / "ui" / "node_modules" / "node-domexception" / ".history"
+        / "test_20210527205957.js"
+    )
+    leftover_dist = plugin / "weekly" / "ui" / "dist" / "index.html"
     dated.parent.mkdir(parents=True)
     dated.write_text("raise SystemExit('stale week harness')\n", encoding="utf-8")
     dated_pyc.parent.mkdir(parents=True)
@@ -82,6 +87,10 @@ def test_install_drops_cursor_tree_and_dated_test_files(tmp_path: Path):
     release_note.write_text("# old note\n", encoding="utf-8")
     calendar.parent.mkdir(parents=True)
     calendar.write_text("# stale dated fixture\n", encoding="utf-8")
+    leftover_modules.parent.mkdir(parents=True)
+    leftover_modules.write_text("throw new Error('stale dated harness')\n", encoding="utf-8")
+    leftover_dist.parent.mkdir(parents=True)
+    leftover_dist.write_text("<html>stale ui dist</html>\n", encoding="utf-8")
     (tmp_path / "bin").mkdir(exist_ok=True)
     hermes = _stub_hermes(tmp_path / "bin")
 
@@ -101,6 +110,10 @@ def test_install_drops_cursor_tree_and_dated_test_files(tmp_path: Path):
     assert not retired_module.exists()
     assert not release_note.exists()
     assert not calendar.exists()
+    assert not leftover_modules.exists()
+    assert not (plugin / "weekly" / "ui" / "node_modules").exists()
+    assert not leftover_dist.exists()
+    assert not (plugin / "weekly" / "ui" / "dist").exists()
     skill = home / "skills" / "memory-health-once" / "SKILL.md"
     assert skill.is_file()
     assert "name: memory-health-once" in skill.read_text(encoding="utf-8")

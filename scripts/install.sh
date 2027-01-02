@@ -150,6 +150,10 @@ purge_retired_mymemory_harnesses() {
   local dest="$1"
   local pack="${2:-}"
   rm -rf "$dest/.cursor"
+  # rsync --exclude does not delete a node_modules tree an earlier pack left
+  # on the gateway. Those trees hold dated harness files such as
+  # test_20210527205957.js, which are not the plugin suite.
+  rm -rf "$dest/weekly/ui/node_modules" "$dest/weekly/ui/dist"
   find "$dest/weekly" -maxdepth 1 -type f -name 'debug_*.py' -delete 2>/dev/null || true
   find "$dest" -type f \( \
       -name 'probe_*.py' -o -name 'probe_*.pyc' \

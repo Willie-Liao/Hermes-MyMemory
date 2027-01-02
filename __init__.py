@@ -30,6 +30,9 @@ _REQUIREMENTS_FILE = Path(__file__).resolve().parent / "pyproject.toml"
 _LOAD_STARTED = time.perf_counter()
 # Tests join this so a background install can be asserted without blocking load.
 _DEPS_INSTALL_THREAD: threading.Thread | None = None
+# Hermes imports this pack twice under two module names. One align/install at a time.
+_DEPS_ALIGN_LOCK = threading.Lock()
+_DEPS_START_LOCK = threading.Lock()
 _LOCK_NAME_ALIASES = {
     "pyyaml": "pyyaml",
     "yaml": "pyyaml",
@@ -392,7 +395,9 @@ def harmonize_runtime_requirements(req_path: Path | None = None) -> list[str]:
     new_specs = [_harmonized_spec(item, lock) if isinstance(item, str) else str(item) for item in deps]
     rewritten = _replace_dependency_specs(text, new_specs)
     if rewritten != text:
-        path.write_text(rewritten, encoding="utf-8")
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(rewritten, encoding="utf-8")
+        os.replace(tmp, path)
     return new_specs
 
 
@@ -444,10 +449,11 @@ def ensure_runtime_deps(*, background: bool = True) -> None:
 
     The list is pyproject.toml project.dependencies, the same file install.sh
     and the cloud push install, so a second requirements file cannot drift.
-    distribution() only reads metadata. The pip install and gateway restart
-    run on a daemon thread so register() still happens this process; the next
-    process imports the new packages. Tests pass background=False. Skip under
-    pytest so collection does not download wheels.
+    GitHub lock checks, PyPI plugin-only walks, the metadata check, pip
+    install, and gateway restart run on a daemon thread so register() still
+    happens this process. install.sh still calls harmonize in the foreground.
+    Tests pass background=False. Skip under pytest so collection does not
+    download wheels.
     """
     if os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get(
         "MYMEMORY_SKIP_RUNTIME_DEPS"
@@ -457,8 +463,36 @@ def ensure_runtime_deps(*, background: bool = True) -> None:
     if not req.is_file():
         logger.error("MyMemory pyproject.toml missing at %s", req)
         return
-    harmonize_runtime_requirements(req)
-    _reenable_if_disabled(_hermes_home())
+
+    def _align_and_install() -> None:
+        """Rewrite pins and install missing wheels off the plugin-load thread."""
+        with _DEPS_ALIGN_LOCK:
+            try:
+                harmonize_runtime_requirements(req)
+                _reenable_if_disabled(_hermes_home())
+                _check_and_install_runtime_deps(req)
+            except Exception:
+                if not background:
+                    raise
+                logger.exception("MyMemory runtime dependency alignment failed")
+
+    if not background:
+        _align_and_install()
+        return
+    global _DEPS_INSTALL_THREAD
+    with _DEPS_START_LOCK:
+        if _DEPS_INSTALL_THREAD is not None and _DEPS_INSTALL_THREAD.is_alive():
+            return
+        _DEPS_INSTALL_THREAD = threading.Thread(
+            target=_align_and_install,
+            name="mymemory-runtime-deps",
+            daemon=True,
+        )
+        _DEPS_INSTALL_THREAD.start()
+
+
+def _check_and_install_runtime_deps(req: Path) -> None:
+    """Compare installed metadata to pyproject pins and install any misses."""
     try:
         text = req.read_text(encoding="utf-8")
     except OSError as exc:
@@ -672,16 +706,7 @@ def ensure_runtime_deps(*, background: bool = True) -> None:
         except OSError as exc:
             logger.error("MyMemory gateway restart failed to start: %s", exc)
 
-    if not background:
-        _install_then_restart()
-        return
-    global _DEPS_INSTALL_THREAD
-    _DEPS_INSTALL_THREAD = threading.Thread(
-        target=_install_then_restart,
-        name="mymemory-runtime-deps",
-        daemon=True,
-    )
-    _DEPS_INSTALL_THREAD.start()
+    _install_then_restart()
 
 
 ensure_runtime_deps()
